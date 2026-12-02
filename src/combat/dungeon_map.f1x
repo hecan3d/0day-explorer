@@ -22,12 +22,13 @@ struct DungeonMap:
     tiles: arr[u8, 576]
     rooms: arr[DungeonRoom, 5]
     room_count: i32 = 0
+    floor_level: i32 = 1
     spawn_x: f32 = 3.5_f32
     spawn_y: f32 = 3.5_f32
     gate_x: i32 = 20
     gate_y: i32 = 20
-    enemy_spawn_x: arr[f32, 8]
-    enemy_spawn_y: arr[f32, 8]
+    enemy_spawn_x: arr[f32, 16]
+    enemy_spawn_y: arr[f32, 16]
     enemy_spawn_count: i32 = 0
 
 fn dmap_in_bounds(x: i32, y: i32) -> bool:
@@ -65,34 +66,61 @@ fn dmap_carve_corridor(dmap: ptr[DungeonMap], x1: i32, y1: i32, x2: i32, y2: i32
             cy = cy - 1
     dmap_carve_room(dmap, x2, y2, 2, 2)
 
-fn dungeon_generate(dmap: ptr[DungeonMap]):
+fn dungeon_generate_level(dmap: ptr[DungeonMap], level: i32):
+    dmap.floor_level = level
     for i in 0..DUNGEON_CELLS:
         dmap.tiles[i] = DMAP_WALL_CONCRETE
 
     dmap.room_count = 5
-    # 5 rooms laid out across the 24x24 sector with slight random jitter
-    let j0: i32 = math.rand_i32(0, 1)
-    let j1: i32 = math.rand_i32(0, 1)
-    let j2: i32 = math.rand_i32(0, 1)
-    let j3: i32 = math.rand_i32(0, 1)
+    # Randomized room sizes & positions across 5 sector zones
+    let rw0: i32 = math.rand_i32(4, 6)
+    let rh0: i32 = math.rand_i32(4, 6)
+    let rx0: i32 = math.rand_i32(1, 3)
+    let ry0: i32 = math.rand_i32(1, 3)
 
-    dmap.rooms[0] = DungeonRoom(x: 2, y: 2, w: 5, h: 5, cx: 4, cy: 4)
-    dmap.rooms[1] = DungeonRoom(x: 10 + j0, y: 2 + j1, w: 5, h: 5, cx: 12 + j0, cy: 4 + j1)
-    dmap.rooms[2] = DungeonRoom(x: 16, y: 8 + j2, w: 5, h: 5, cx: 18, cy: 10 + j2)
-    dmap.rooms[3] = DungeonRoom(x: 7 + j3, y: 12, w: 6, h: 5, cx: 10 + j3, cy: 14)
-    dmap.rooms[4] = DungeonRoom(x: 16, y: 17, w: 6, h: 5, cx: 19, cy: 19)
+    let rw1: i32 = math.rand_i32(4, 6)
+    let rh1: i32 = math.rand_i32(4, 6)
+    let rx1: i32 = math.rand_i32(9, 13)
+    let ry1: i32 = math.rand_i32(1, 4)
+
+    let rw2: i32 = math.rand_i32(4, 6)
+    let rh2: i32 = math.rand_i32(4, 6)
+    let rx2: i32 = math.rand_i32(15, 17)
+    let ry2: i32 = math.rand_i32(7, 10)
+
+    let rw3: i32 = math.rand_i32(5, 7)
+    let rh3: i32 = math.rand_i32(4, 6)
+    let rx3: i32 = math.rand_i32(3, 8)
+    let ry3: i32 = math.rand_i32(11, 14)
+
+    let rw4: i32 = math.rand_i32(5, 6)
+    let rh4: i32 = math.rand_i32(4, 6)
+    let rx4: i32 = math.rand_i32(14, 16)
+    let ry4: i32 = math.rand_i32(16, 17)
+
+    dmap.rooms[0] = DungeonRoom(x: rx0, y: ry0, w: rw0, h: rh0, cx: rx0 + rw0 / 2, cy: ry0 + rh0 / 2)
+    dmap.rooms[1] = DungeonRoom(x: rx1, y: ry1, w: rw1, h: rh1, cx: rx1 + rw1 / 2, cy: ry1 + rh1 / 2)
+    dmap.rooms[2] = DungeonRoom(x: rx2, y: ry2, w: rw2, h: rh2, cx: rx2 + rw2 / 2, cy: ry2 + rh2 / 2)
+    dmap.rooms[3] = DungeonRoom(x: rx3, y: ry3, w: rw3, h: rh3, cx: rx3 + rw3 / 2, cy: ry3 + rh3 / 2)
+    dmap.rooms[4] = DungeonRoom(x: rx4, y: ry4, w: rw4, h: rh4, cx: rx4 + rw4 / 2, cy: ry4 + rh4 / 2)
 
     for r in 0..5:
         dmap_carve_room(dmap, dmap.rooms[r].x, dmap.rooms[r].y, dmap.rooms[r].w, dmap.rooms[r].h)
 
+    # Connect rooms with random horizontal-first or vertical-first L-corridors
     for r in 0..4:
-        dmap_carve_corridor(dmap, dmap.rooms[r].cx, dmap.rooms[r].cy, dmap.rooms[r + 1].cx, dmap.rooms[r + 1].cy)
+        if math.rand_i32(0, 1) == 0:
+            dmap_carve_corridor(dmap, dmap.rooms[r].cx, dmap.rooms[r].cy, dmap.rooms[r + 1].cx, dmap.rooms[r + 1].cy)
+        else:
+            dmap_carve_corridor(dmap, dmap.rooms[r + 1].cx, dmap.rooms[r + 1].cy, dmap.rooms[r].cx, dmap.rooms[r].cy)
 
-    # Add runic pillars inside larger rooms
-    dmap.tiles[dmap_idx(dmap.rooms[1].x + 1, dmap.rooms[1].y + 1)] = DMAP_WALL_RUNIC
-    dmap.tiles[dmap_idx(dmap.rooms[3].x + 1, dmap.rooms[3].y + 1)] = DMAP_WALL_RUNIC
-    dmap.tiles[dmap_idx(dmap.rooms[3].x + 4, dmap.rooms[3].y + 3)] = DMAP_WALL_RUNIC
-    dmap.tiles[dmap_idx(dmap.rooms[4].x + 1, dmap.rooms[4].y + 1)] = DMAP_WALL_RUNIC
+    # Random runic pillars inside rooms 1..4
+    for r in 1..5:
+        if dmap.rooms[r].w >= 5 and dmap.rooms[r].h >= 5:
+            let px: i32 = dmap.rooms[r].x + math.rand_i32(1, dmap.rooms[r].w - 2)
+            let py: i32 = dmap.rooms[r].y + math.rand_i32(1, dmap.rooms[r].h - 2)
+            if px != dmap.rooms[r].cx or py != dmap.rooms[r].cy:
+                dmap.tiles[dmap_idx(px, py)] = DMAP_WALL_RUNIC
 
     # Player spawn in Room 0
     dmap.spawn_x = (dmap.rooms[0].cx as f32) + 0.5_f32
@@ -100,21 +128,32 @@ fn dungeon_generate(dmap: ptr[DungeonMap]):
 
     # Locked evacuation gate on far wall of Room 4
     dmap.gate_x = dmap.rooms[4].x + dmap.rooms[4].w
+    if dmap.gate_x >= (DUNGEON_W - 1):
+        dmap.gate_x = DUNGEON_W - 2
     dmap.gate_y = dmap.rooms[4].cy
-    if dmap_in_bounds(dmap.gate_x, dmap.gate_y):
-        dmap.tiles[dmap_idx(dmap.gate_x, dmap.gate_y)] = DMAP_GATE_LOCKED
+    dmap.tiles[dmap_idx(dmap.gate_x, dmap.gate_y)] = DMAP_GATE_LOCKED
+    # Ensure tile just in front of gate is floor
+    dmap.tiles[dmap_idx(dmap.gate_x - 1, dmap.gate_y)] = DMAP_FLOOR
 
-    # 6 Enemy spawns across rooms 1..4
-    dmap.enemy_spawn_count = 6
-    dmap.enemy_spawn_x[0] = (dmap.rooms[1].cx as f32) + 0.5_f32
-    dmap.enemy_spawn_y[0] = (dmap.rooms[1].cy as f32) + 0.5_f32
-    dmap.enemy_spawn_x[1] = (dmap.rooms[2].cx as f32) + 0.5_f32
-    dmap.enemy_spawn_y[1] = (dmap.rooms[2].cy as f32) + 0.5_f32
-    dmap.enemy_spawn_x[2] = (dmap.rooms[2].cx as f32) - 0.8_f32
-    dmap.enemy_spawn_y[2] = (dmap.rooms[2].cy as f32) + 0.8_f32
-    dmap.enemy_spawn_x[3] = (dmap.rooms[3].cx as f32) + 0.5_f32
-    dmap.enemy_spawn_y[3] = (dmap.rooms[3].cy as f32) + 0.5_f32
-    dmap.enemy_spawn_x[4] = (dmap.rooms[4].cx as f32) - 0.5_f32
-    dmap.enemy_spawn_y[4] = (dmap.rooms[4].cy as f32) - 0.5_f32
-    dmap.enemy_spawn_x[5] = (dmap.rooms[4].cx as f32) + 0.8_f32
-    dmap.enemy_spawn_y[5] = (dmap.rooms[4].cy as f32) + 0.5_f32
+    # Random enemy spawns in rooms 1..4, scaling with floor level (6..16)
+    let mut target_cnt: i32 = 5 + level * 2
+    if target_cnt > 16:
+        target_cnt = 16
+    dmap.enemy_spawn_count = 0
+    for i in 0..target_cnt:
+        let r_idx: i32 = 1 + (i % 4)
+        let mut sx: i32 = dmap.rooms[r_idx].cx
+        let mut sy: i32 = dmap.rooms[r_idx].cy
+        for _try in 0..8:
+            let tx: i32 = dmap.rooms[r_idx].x + math.rand_i32(0, dmap.rooms[r_idx].w - 1)
+            let ty: i32 = dmap.rooms[r_idx].y + math.rand_i32(0, dmap.rooms[r_idx].h - 1)
+            if not dmap_is_solid(dmap, tx, ty):
+                sx = tx
+                sy = ty
+                break
+        dmap.enemy_spawn_x[i] = (sx as f32) + 0.5_f32
+        dmap.enemy_spawn_y[i] = (sy as f32) + 0.5_f32
+        dmap.enemy_spawn_count = dmap.enemy_spawn_count + 1
+
+fn dungeon_generate(dmap: ptr[DungeonMap]):
+    dungeon_generate_level(dmap, 1)

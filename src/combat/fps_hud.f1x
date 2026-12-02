@@ -110,7 +110,7 @@ fn fps_hud_render(cs: ptr[CombatState], dmap: ptr[DungeonMap], rc: ptr[Raycaster
     # Top-Left Unit Frame
     draw_wow_panel(win, 12.0_f32, 8.0_f32, 310.0_f32, 88.0_f32)
     draw_operator_portrait(win, 22.0_f32, 18.0_f32, 68.0_f32, cs.total_time)
-    win.text("OPERATOR // RIFT MODE", 100.0_f32, 18.0_f32, 13.0_f32, gfx.rgba(255, 215, 0, 255))
+    win.text(strings.concat("RIFT FLOOR: ", strings.from_i64(cs.dungeon_level as i64, ui_ar), ui_ar), 100.0_f32, 18.0_f32, 13.0_f32, gfx.rgba(255, 215, 0, 255))
 
     let hp_str: str = strings.concat("SUIT HP: ", strings.from_i64(cs.hp as i64, ui_ar), ui_ar)
     draw_wow_bar(win, 100.0_f32, 38.0_f32, 210.0_f32, 20.0_f32, cs.hp / cs.max_hp, gfx.rgba(46, 160, 67, 255), hp_str)
@@ -180,7 +180,7 @@ fn fps_hud_render(cs: ptr[CombatState], dmap: ptr[DungeonMap], rc: ptr[Raycaster
     win.text(strings.concat("REMAINING HOSTILES: ", strings.from_i64(alive_cnt as i64, ui_ar), ui_ar), 818.0_f32, 258.0_f32, 13.0_f32, gfx.rgba(239, 68, 68, 255))
 
     if alive_cnt == 0:
-        win.text("EVACUATION GATE: UNLOCKED", 818.0_f32, 284.0_f32, 13.0_f32, gfx.rgba(52, 211, 153, 255))
+        win.text("EVACUATION GATE: UNLOCKED (WALK IN)", 818.0_f32, 284.0_f32, 13.0_f32, gfx.rgba(52, 211, 153, 255))
     else:
         win.text("EVACUATION GATE: LOCKED", 818.0_f32, 284.0_f32, 13.0_f32, gfx.rgba(245, 158, 11, 255))
 
@@ -205,3 +205,5 @@ fn fps_hud_render(cs: ptr[CombatState], dmap: ptr[DungeonMap], rc: ptr[Raycaster
             win.text("> [ALERT] Suit critical! Respawned at entry", 828.0_f32, ly, 12.0_f32, gfx.rgba(239, 68, 68, 255))
         elif lt == EVENT_ITEM_STORED_ARMORY:
             win.text("> [ARMORY] Delivered supplies to base buffer", 828.0_f32, ly, 12.0_f32, gfx.rgba(52, 211, 153, 255))
+        elif lt == EVENT_FLOOR_CLEARED:
+            win.text("> [RIFT] Entered deeper sector (harder hostiles!)", 828.0_f32, ly, 12.0_f32, gfx.rgba(213, 0, 249, 255))

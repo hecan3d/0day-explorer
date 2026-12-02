@@ -46,7 +46,7 @@ fn mirror_bus_to_ui_log(eng: ptr[EngineState], fui: ptr[FarmUIState]):
     for k in 0..(cnt as i32):
         let idx: i32 = ((eng.bus.head + (k as u32)) % (MAX_EVENTS as u32)) as i32
         let ev_t: u32 = eng.bus.event_type[idx]
-        if ev_t >= EVENT_PIPE_OVERLOAD and ev_t <= EVENT_ITEM_STORED_ARMORY:
+        if ev_t >= EVENT_PIPE_OVERLOAD and ev_t <= EVENT_FLOOR_CLEARED:
             farm_ui_push_log(fui, ev_t, eng.bus.value[idx])
 
 fn main() -> i32:

@@ -104,6 +104,7 @@ struct CombatState:
     hit_marker_timer: f32 = 0.0_f32
     carbine_heat: f32 = 0.0_f32
     kills: i32 = 0
+    dungeon_level: i32 = 1
     condensate_ammo: u32 = 0
     pulse_cells: u32 = 0
     coolant_charges: u32 = 0
@@ -138,32 +139,60 @@ fn combat_spawn_enemies(cs: ptr[CombatState], dmap: ptr[DungeonMap]):
     for i in 0..MAX_ENEMIES:
         cs.enemies[i].active = 0 as u8
 
+    let lvl: i32 = cs.dungeon_level
+    let hp_scale: f32 = 1.0_f32 + ((lvl - 1) as f32) * 0.35_f32
+    let mut spd_scale: f32 = 1.0_f32 + ((lvl - 1) as f32) * 0.08_f32
+    if spd_scale > 1.6_f32:
+        spd_scale = 1.6_f32
+
     let n: i32 = dmap.enemy_spawn_count
     for i in 0..n:
         if i >= MAX_ENEMIES:
             break
-        let k: u8 = (i % 3) as u8
+        let roll: i32 = math.rand_i32(0, 99)
+        let mut k: u8 = 0 as u8
+        if roll < (30 + lvl * 8):
+            if math.rand_i32(0, 1) == 0:
+                k = 1 as u8
+            else:
+                k = 2 as u8
         cs.enemies[i].active = 1 as u8
         cs.enemies[i].x = dmap.enemy_spawn_x[i]
         cs.enemies[i].y = dmap.enemy_spawn_y[i]
         cs.enemies[i].kind = k
         if k == (0 as u8):
-            cs.enemies[i].hp = 45.0_f32
-            cs.enemies[i].speed = 2.2_f32
+            cs.enemies[i].hp = 45.0_f32 * hp_scale
+            cs.enemies[i].speed = 2.2_f32 * spd_scale
         elif k == (1 as u8):
-            cs.enemies[i].hp = 65.0_f32
-            cs.enemies[i].speed = 1.4_f32
+            cs.enemies[i].hp = 65.0_f32 * hp_scale
+            cs.enemies[i].speed = 1.4_f32 * spd_scale
         else:
-            cs.enemies[i].hp = 125.0_f32
-            cs.enemies[i].speed = 1.0_f32
+            cs.enemies[i].hp = 125.0_f32 * hp_scale
+            cs.enemies[i].speed = 1.0_f32 * spd_scale
         cs.enemies[i].max_hp = cs.enemies[i].hp
         cs.enemies[i].attack_cd = 0.6_f32
         cs.enemies[i].dot_timer = 0.0_f32
         cs.enemies[i].hurt_timer = 0.0_f32
         cs.enemy_count = cs.enemy_count + 1
 
+fn combat_next_floor(cs: ptr[CombatState], dmap: ptr[DungeonMap], eng: ptr[EngineState]):
+    cs.dungeon_level = cs.dungeon_level + 1
+    dungeon_generate_level(dmap, cs.dungeon_level)
+    cs.px = dmap.spawn_x
+    cs.py = dmap.spawn_y
+    for i in 0..MAX_LOOT:
+        cs.loot[i].active = 0 as u8
+    cs.loot_count = 0
+    for i in 0..MAX_PROJECTILES:
+        cs.projectiles[i].active = 0 as u8
+    for i in 0..MAX_PARTICLES:
+        cs.particles[i].active = 0 as u8
+    combat_spawn_enemies(cs, dmap)
+    event_bus_push(&eng.bus, EVENT_FLOOR_CLEARED, cs.dungeon_level as u32, cs.enemy_count as u32, cs.dungeon_level as f32)
+
 fn combat_init(cs: ptr[CombatState], dmap: ptr[DungeonMap]):
-    dungeon_generate(dmap)
+    cs.dungeon_level = 1
+    dungeon_generate_level(dmap, 1)
     cs.px = dmap.spawn_x
     cs.py = dmap.spawn_y
     cs.yaw = 0.0_f32
@@ -657,3 +686,13 @@ fn combat_sim_tick(cs: ptr[CombatState], dmap: ptr[DungeonMap], reg: ptr[ModRegi
             cs.slots[target_slot].mana_cost = cs.loot[i].mana_cost
             cs.slots[target_slot].power = cs.loot[i].power
             event_bus_push(&eng.bus, EVENT_MODULE_EQUIPPED, target_slot as u32, cs.loot[i].module_id, cs.loot[i].kind as f32)
+
+    # Enter unlocked evacuation gate to advance to next harder floor
+    if dmap_in_bounds(dmap.gate_x, dmap.gate_y):
+        if dmap.tiles[dmap_idx(dmap.gate_x, dmap.gate_y)] == DMAP_GATE_OPEN:
+            let gx: f32 = (dmap.gate_x as f32) + 0.5_f32
+            let gy: f32 = (dmap.gate_y as f32) + 0.5_f32
+            let gdx: f32 = cs.px - gx
+            let gdy: f32 = cs.py - gy
+            if (gdx * gdx + gdy * gdy) < (1.25_f32 * 1.25_f32):
+                combat_next_floor(cs, dmap, eng)
