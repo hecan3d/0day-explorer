@@ -1,0 +1,659 @@
+import input
+import math
+import "../core/ecs.f1x"
+import "../core/engine.f1x"
+import "../core/api.f1x"
+import "../core/mod_loader.f1x"
+import "dungeon_map.f1x"
+
+const WEAPON_CLEAVER: i32 = 1
+const WEAPON_CARBINE: i32 = 2
+const WEAPON_LAUNCHER: i32 = 3
+
+const MOD_KIND_ARC_BLAST: u32 = 0
+const MOD_KIND_PHASE_DASH: u32 = 1
+const MOD_KIND_SPORE_NOVA: u32 = 2
+
+const MAX_ENEMIES: i32 = 32
+const MAX_LOOT: i32 = 32
+const MAX_PROJECTILES: i32 = 24
+const MAX_PARTICLES: i32 = 48
+
+const KEY_W: i32 = 87
+const KEY_S: i32 = 83
+const KEY_A: i32 = 65
+const KEY_D: i32 = 68
+const KEY_SPACE: i32 = 32
+const KEY_C: i32 = 67
+const KEY_F: i32 = 70
+const KEY_V: i32 = 86
+const KEY_Q: i32 = 81
+const KEY_E: i32 = 69
+const KEY_R: i32 = 82
+const KEY_LEFT: i32 = 263
+const KEY_RIGHT: i32 = 262
+const KEY_1: i32 = 49
+const KEY_2: i32 = 50
+const KEY_3: i32 = 51
+
+struct AbilitySlot:
+    module_id: u32 = 0
+    kind: u32 = 0
+    cooldown_max: f32 = 4.0_f32
+    cooldown_left: f32 = 0.0_f32
+    mana_cost: f32 = 10.0_f32
+    power: f32 = 35.0_f32
+
+struct Enemy:
+    active: u8 = 0
+    x: f32 = 0.0_f32
+    y: f32 = 0.0_f32
+    hp: f32 = 60.0_f32
+    max_hp: f32 = 60.0_f32
+    speed: f32 = 1.6_f32
+    attack_cd: f32 = 0.0_f32
+    dot_timer: f32 = 0.0_f32
+    hurt_timer: f32 = 0.0_f32
+    kind: u8 = 0
+
+struct LootModule:
+    active: u8 = 0
+    x: f32 = 0.0_f32
+    y: f32 = 0.0_f32
+    module_id: u32 = 0
+    kind: u32 = 0
+    cooldown: f32 = 4.0_f32
+    mana_cost: f32 = 10.0_f32
+    power: f32 = 35.0_f32
+
+struct Projectile:
+    active: u8 = 0
+    is_enemy: u8 = 0
+    x: f32 = 0.0_f32
+    y: f32 = 0.0_f32
+    vx: f32 = 0.0_f32
+    vy: f32 = 0.0_f32
+    life: f32 = 2.0_f32
+    damage: f32 = 65.0_f32
+
+struct CombatParticle:
+    active: u8 = 0
+    x: f32 = 0.0_f32
+    y: f32 = 0.0_f32
+    z: f32 = 0.5_f32
+    vx: f32 = 0.0_f32
+    vy: f32 = 0.0_f32
+    vz: f32 = 0.0_f32
+    life: f32 = 0.4_f32
+    is_spark: u8 = 0
+
+struct CombatState:
+    px: f32 = 3.5_f32
+    py: f32 = 3.5_f32
+    yaw: f32 = 0.0_f32
+    hp: f32 = 100.0_f32
+    max_hp: f32 = 100.0_f32
+    aether: f32 = 100.0_f32
+    max_aether: f32 = 100.0_f32
+    invuln_timer: f32 = 0.0_f32
+    walk_bob: f32 = 0.0_f32
+    active_weapon: i32 = 2
+    fire_cooldown: f32 = 0.0_f32
+    recoil_timer: f32 = 0.0_f32
+    muzzle_timer: f32 = 0.0_f32
+    hit_marker_timer: f32 = 0.0_f32
+    carbine_heat: f32 = 0.0_f32
+    kills: i32 = 0
+    condensate_ammo: u32 = 0
+    pulse_cells: u32 = 0
+    coolant_charges: u32 = 0
+    med_stims: u32 = 0
+    void_cores: u32 = 0
+    void_seeds: u32 = 0
+    aim_on_enemy: u8 = 0
+    slots: arr[AbilitySlot, 3]
+    next_replace_slot: i32 = 0
+    enemies: arr[Enemy, 32]
+    enemy_count: i32 = 0
+    loot: arr[LootModule, 32]
+    loot_count: i32 = 0
+    projectiles: arr[Projectile, 24]
+    particles: arr[CombatParticle, 48]
+    total_time: f32 = 0.0_f32
+
+fn combat_can_walk(dmap: ptr[DungeonMap], x: f32, y: f32) -> bool:
+    let r: f32 = 0.24_f32
+    if dmap_is_solid(dmap, (x - r) as i32, (y - r) as i32):
+        return false
+    if dmap_is_solid(dmap, (x + r) as i32, (y - r) as i32):
+        return false
+    if dmap_is_solid(dmap, (x - r) as i32, (y + r) as i32):
+        return false
+    if dmap_is_solid(dmap, (x + r) as i32, (y + r) as i32):
+        return false
+    return true
+
+fn combat_spawn_enemies(cs: ptr[CombatState], dmap: ptr[DungeonMap]):
+    cs.enemy_count = 0
+    for i in 0..MAX_ENEMIES:
+        cs.enemies[i].active = 0 as u8
+
+    let n: i32 = dmap.enemy_spawn_count
+    for i in 0..n:
+        if i >= MAX_ENEMIES:
+            break
+        let k: u8 = (i % 3) as u8
+        cs.enemies[i].active = 1 as u8
+        cs.enemies[i].x = dmap.enemy_spawn_x[i]
+        cs.enemies[i].y = dmap.enemy_spawn_y[i]
+        cs.enemies[i].kind = k
+        if k == (0 as u8):
+            cs.enemies[i].hp = 45.0_f32
+            cs.enemies[i].speed = 2.2_f32
+        elif k == (1 as u8):
+            cs.enemies[i].hp = 65.0_f32
+            cs.enemies[i].speed = 1.4_f32
+        else:
+            cs.enemies[i].hp = 125.0_f32
+            cs.enemies[i].speed = 1.0_f32
+        cs.enemies[i].max_hp = cs.enemies[i].hp
+        cs.enemies[i].attack_cd = 0.6_f32
+        cs.enemies[i].dot_timer = 0.0_f32
+        cs.enemies[i].hurt_timer = 0.0_f32
+        cs.enemy_count = cs.enemy_count + 1
+
+fn combat_init(cs: ptr[CombatState], dmap: ptr[DungeonMap]):
+    dungeon_generate(dmap)
+    cs.px = dmap.spawn_x
+    cs.py = dmap.spawn_y
+    cs.yaw = 0.0_f32
+    cs.hp = 100.0_f32
+    cs.max_hp = 100.0_f32
+    cs.aether = 100.0_f32
+    cs.max_aether = 100.0_f32
+    cs.invuln_timer = 0.0_f32
+    cs.walk_bob = 0.0_f32
+    cs.active_weapon = WEAPON_CARBINE
+    cs.fire_cooldown = 0.0_f32
+    cs.recoil_timer = 0.0_f32
+    cs.muzzle_timer = 0.0_f32
+    cs.hit_marker_timer = 0.0_f32
+    cs.kills = 0
+    cs.aim_on_enemy = 0 as u8
+    cs.next_replace_slot = 0
+    cs.total_time = 0.0_f32
+
+    for s in 0..3:
+        cs.slots[s].module_id = 0 as u32
+        cs.slots[s].kind = 0 as u32
+        cs.slots[s].cooldown_max = 4.0_f32
+        cs.slots[s].cooldown_left = 0.0_f32
+        cs.slots[s].mana_cost = 10.0_f32
+        cs.slots[s].power = 35.0_f32
+
+    for i in 0..MAX_LOOT:
+        cs.loot[i].active = 0 as u8
+    cs.loot_count = 0
+    for i in 0..MAX_PROJECTILES:
+        cs.projectiles[i].active = 0 as u8
+    for i in 0..MAX_PARTICLES:
+        cs.particles[i].active = 0 as u8
+    cs.carbine_heat = 0.0_f32
+
+    combat_spawn_enemies(cs, dmap)
+
+fn combat_spawn_loot(cs: ptr[CombatState], reg: ptr[ModRegistry], eng: ptr[EngineState], x: f32, y: f32):
+    let mut slot: i32 = -1
+    for i in 0..MAX_LOOT:
+        if cs.loot[i].active == (0 as u8):
+            slot = i
+            break
+    if slot < 0:
+        return
+
+    let mut kind: u32 = math.rand_i32(0, 2) as u32
+    let mut mod_id: u32 = kind + (1 as u32)
+    let mut cd: f32 = 4.5_f32
+    let mut cost: f32 = 12.0_f32
+    let mut pwr: f32 = 45.0_f32
+
+    if (reg as u64) != (0 as u64) and reg.ability_module_count > (0 as u32):
+        let ridx: i32 = math.rand_i32(0, (reg.ability_module_count as i32) - 1)
+        mod_id = reg.ability_modules[ridx].id
+        kind = reg.ability_modules[ridx].kind
+        cd = reg.ability_modules[ridx].cooldown
+        cost = reg.ability_modules[ridx].mana_cost
+        pwr = reg.ability_modules[ridx].power
+
+    cs.loot[slot].active = 1 as u8
+    cs.loot[slot].x = x
+    cs.loot[slot].y = y
+    cs.loot[slot].module_id = mod_id
+    cs.loot[slot].kind = kind
+    cs.loot[slot].cooldown = cd
+    cs.loot[slot].mana_cost = cost
+    cs.loot[slot].power = pwr
+    if slot >= cs.loot_count:
+        cs.loot_count = slot + 1
+    event_bus_push(&eng.bus, EVENT_MODULE_DROPPED, slot as u32, mod_id, kind as f32)
+
+fn combat_spawn_particles(cs: ptr[CombatState], x: f32, y: f32, is_spark: u8, count: i32):
+    let mut spawned: i32 = 0
+    for i in 0..MAX_PARTICLES:
+        if spawned >= count:
+            break
+        if cs.particles[i].active == (0 as u8):
+            cs.particles[i].active = 1 as u8
+            cs.particles[i].x = x
+            cs.particles[i].y = y
+            cs.particles[i].z = 0.45_f32
+            cs.particles[i].vx = math.rand_range(-1.8_f32, 1.8_f32)
+            cs.particles[i].vy = math.rand_range(-1.8_f32, 1.8_f32)
+            cs.particles[i].vz = math.rand_range(0.4_f32, 1.6_f32)
+            cs.particles[i].life = 0.35_f32
+            cs.particles[i].is_spark = is_spark
+            spawned = spawned + 1
+
+fn combat_damage_enemy(cs: ptr[CombatState], dmap: ptr[DungeonMap], reg: ptr[ModRegistry], eng: ptr[EngineState], idx: i32, dmg: f32):
+    if idx < 0 or idx >= MAX_ENEMIES or cs.enemies[idx].active != (1 as u8):
+        return
+    cs.enemies[idx].hp = cs.enemies[idx].hp - dmg
+    cs.enemies[idx].hurt_timer = 0.16_f32
+    cs.hit_marker_timer = 0.15_f32
+    combat_spawn_particles(cs, cs.enemies[idx].x, cs.enemies[idx].y, cs.enemies[idx].kind == (2 as u8), 4)
+
+    if cs.enemies[idx].hp <= 0.0_f32:
+        cs.enemies[idx].active = 2 as u8
+        cs.kills = cs.kills + 1
+        event_bus_push(&eng.bus, EVENT_ENEMY_KILLED, idx as u32, cs.kills as u32, dmg)
+
+        if math.rand_f32() < 0.60_f32:
+            combat_spawn_loot(cs, reg, eng, cs.enemies[idx].x, cs.enemies[idx].y)
+        if math.rand_f32() < 0.35_f32:
+            cs.void_seeds = cs.void_seeds + (1 as u32)
+
+        # Unlock gate if all enemies cleared
+        let mut alive_left: i32 = 0
+        for k in 0..cs.enemy_count:
+            if cs.enemies[k].active == (1 as u8):
+                alive_left = alive_left + 1
+        if alive_left == 0 and dmap_in_bounds(dmap.gate_x, dmap.gate_y):
+            dmap.tiles[dmap_idx(dmap.gate_x, dmap.gate_y)] = DMAP_GATE_OPEN
+
+fn combat_has_los(dmap: ptr[DungeonMap], x0: f32, y0: f32, x1: f32, y1: f32) -> bool:
+    let dx: f32 = x1 - x0
+    let dy: f32 = y1 - y0
+    let dist: f32 = math.sqrt(dx * dx + dy * dy)
+    if dist < 0.1_f32:
+        return true
+    let steps: i32 = (dist / 0.2_f32) as i32
+    if steps <= 0:
+        return true
+    for s in 1..steps:
+        let t: f32 = (s as f32) / (steps as f32)
+        let sx: f32 = x0 + dx * t
+        let sy: f32 = y0 + dy * t
+        if dmap_is_solid(dmap, sx as i32, sy as i32):
+            return false
+    return true
+
+fn combat_find_aim_enemy(cs: ptr[CombatState], dmap: ptr[DungeonMap], max_dist: f32) -> i32:
+    let dir_x: f32 = math.cos(cs.yaw)
+    let dir_y: f32 = math.sin(cs.yaw)
+    let mut best_idx: i32 = -1
+    let mut best_dist: f32 = max_dist
+
+    for i in 0..cs.enemy_count:
+        if cs.enemies[i].active != (1 as u8):
+            continue
+        let dx: f32 = cs.enemies[i].x - cs.px
+        let dy: f32 = cs.enemies[i].y - cs.py
+        let dist: f32 = math.sqrt(dx * dx + dy * dy)
+        if dist > best_dist or dist < 0.1_f32:
+            continue
+        let dot: f32 = (dx * dir_x + dy * dir_y) / dist
+        if dot > 0.94_f32 and combat_has_los(dmap, cs.px, cs.py, cs.enemies[i].x, cs.enemies[i].y):
+            best_dist = dist
+            best_idx = i
+    return best_idx
+
+fn combat_fire_weapon(cs: ptr[CombatState], dmap: ptr[DungeonMap], reg: ptr[ModRegistry], eng: ptr[EngineState]):
+    if cs.fire_cooldown > 0.0_f32:
+        return
+
+    if cs.active_weapon == WEAPON_CLEAVER:
+        cs.fire_cooldown = 0.28_f32
+        cs.recoil_timer = 0.18_f32
+        let target: i32 = combat_find_aim_enemy(cs, dmap, 1.8_f32)
+        if target >= 0:
+            combat_damage_enemy(cs, dmap, reg, eng, target, 35.0_f32)
+            cs.aether = cs.aether + 5.0_f32
+            if cs.aether > cs.max_aether:
+                cs.aether = cs.max_aether
+        return
+
+    if cs.active_weapon == WEAPON_CARBINE:
+        if cs.pulse_cells > (0 as u32):
+            cs.pulse_cells = cs.pulse_cells - (1 as u32)
+        elif cs.aether >= 2.0_f32:
+            cs.aether = cs.aether - 2.0_f32
+        else:
+            return
+        cs.fire_cooldown = 0.18_f32
+        cs.recoil_timer = 0.10_f32
+        cs.muzzle_timer = 0.06_f32
+        cs.carbine_heat = cs.carbine_heat + 0.18_f32
+        if cs.carbine_heat > 1.0_f32:
+            cs.carbine_heat = 1.0_f32
+        let target: i32 = combat_find_aim_enemy(cs, dmap, 18.0_f32)
+        if target >= 0:
+            combat_damage_enemy(cs, dmap, reg, eng, target, 24.0_f32)
+        return
+
+    if cs.active_weapon == WEAPON_LAUNCHER:
+        if cs.condensate_ammo > (0 as u32):
+            cs.condensate_ammo = cs.condensate_ammo - (1 as u32)
+        elif cs.aether >= 15.0_f32:
+            cs.aether = cs.aether - 15.0_f32
+        else:
+            return
+
+        cs.fire_cooldown = 0.55_f32
+        cs.recoil_timer = 0.24_f32
+        cs.muzzle_timer = 0.09_f32
+
+        for i in 0..MAX_PROJECTILES:
+            if cs.projectiles[i].active == (0 as u8):
+                cs.projectiles[i].active = 1 as u8
+                cs.projectiles[i].is_enemy = 0 as u8
+                cs.projectiles[i].x = cs.px + math.cos(cs.yaw) * 0.4_f32
+                cs.projectiles[i].y = cs.py + math.sin(cs.yaw) * 0.4_f32
+                cs.projectiles[i].vx = math.cos(cs.yaw) * 9.5_f32
+                cs.projectiles[i].vy = math.sin(cs.yaw) * 9.5_f32
+                cs.projectiles[i].life = 2.5_f32
+                cs.projectiles[i].damage = 65.0_f32
+                break
+
+fn combat_activate_slot(cs: ptr[CombatState], dmap: ptr[DungeonMap], reg: ptr[ModRegistry], eng: ptr[EngineState], slot_idx: i32):
+    if slot_idx < 0 or slot_idx >= 3:
+        return
+    if cs.slots[slot_idx].module_id == (0 as u32):
+        return
+    if cs.slots[slot_idx].cooldown_left > 0.0_f32:
+        return
+    if cs.aether < cs.slots[slot_idx].mana_cost:
+        return
+
+    cs.aether = cs.aether - cs.slots[slot_idx].mana_cost
+    cs.slots[slot_idx].cooldown_left = cs.slots[slot_idx].cooldown_max
+    let kind: u32 = cs.slots[slot_idx].kind
+    let pwr: f32 = cs.slots[slot_idx].power
+
+    if kind == MOD_KIND_ARC_BLAST:
+        let dir_x: f32 = math.cos(cs.yaw)
+        let dir_y: f32 = math.sin(cs.yaw)
+        for i in 0..cs.enemy_count:
+            if cs.enemies[i].active == (0 as u8):
+                continue
+            let dx: f32 = cs.enemies[i].x - cs.px
+            let dy: f32 = cs.enemies[i].y - cs.py
+            let dist: f32 = math.sqrt(dx * dx + dy * dy)
+            if dist <= 6.5_f32 and dist > 0.05_f32:
+                let dot: f32 = (dx * dir_x + dy * dir_y) / dist
+                if dot > 0.65_f32 and combat_has_los(dmap, cs.px, cs.py, cs.enemies[i].x, cs.enemies[i].y):
+                    combat_damage_enemy(cs, dmap, reg, eng, i, pwr)
+    elif kind == MOD_KIND_PHASE_DASH:
+        cs.invuln_timer = 1.0_f32
+        let step_x: f32 = math.cos(cs.yaw) * 0.25_f32
+        let step_y: f32 = math.sin(cs.yaw) * 0.25_f32
+        for s in 0..10:
+            if combat_can_walk(dmap, cs.px + step_x, cs.py):
+                cs.px = cs.px + step_x
+            if combat_can_walk(dmap, cs.px, cs.py + step_y):
+                cs.py = cs.py + step_y
+    elif kind == MOD_KIND_SPORE_NOVA:
+        for i in 0..cs.enemy_count:
+            if cs.enemies[i].active == (0 as u8):
+                continue
+            let dx: f32 = cs.enemies[i].x - cs.px
+            let dy: f32 = cs.enemies[i].y - cs.py
+            let dist: f32 = math.sqrt(dx * dx + dy * dy)
+            if dist <= 4.5_f32:
+                cs.enemies[i].dot_timer = 4.0_f32
+                combat_damage_enemy(cs, dmap, reg, eng, i, pwr * 0.5_f32)
+
+fn combat_handle_input(cs: ptr[CombatState], dmap: ptr[DungeonMap], reg: ptr[ModRegistry], eng: ptr[EngineState], dt: f32):
+    if input.key_pressed(KEY_1):
+        cs.active_weapon = WEAPON_CLEAVER
+    elif input.key_pressed(KEY_2):
+        cs.active_weapon = WEAPON_CARBINE
+    elif input.key_pressed(KEY_3):
+        cs.active_weapon = WEAPON_LAUNCHER
+
+    if input.key_pressed(KEY_Q):
+        combat_activate_slot(cs, dmap, reg, eng, 0)
+    if input.key_pressed(KEY_E):
+        combat_activate_slot(cs, dmap, reg, eng, 1)
+    if input.key_pressed(KEY_R):
+        combat_activate_slot(cs, dmap, reg, eng, 2)
+
+    # Consumables from Farm Armory: C (Coolant), F (Med-Stim), V (Void Core upgrade)
+    if input.key_pressed(KEY_C) and cs.coolant_charges > (0 as u32):
+        cs.coolant_charges = cs.coolant_charges - (1 as u32)
+        for s in 0..3:
+            cs.slots[s].cooldown_left = 0.0_f32
+    if input.key_pressed(KEY_F) and cs.med_stims > (0 as u32) and cs.hp < cs.max_hp:
+        cs.med_stims = cs.med_stims - (1 as u32)
+        cs.hp = cs.hp + 40.0_f32
+        if cs.hp > cs.max_hp:
+            cs.hp = cs.max_hp
+    if input.key_pressed(KEY_V) and cs.void_cores > (0 as u32):
+        for s in 0..3:
+            if cs.slots[s].module_id != (0 as u32):
+                cs.void_cores = cs.void_cores - (1 as u32)
+                cs.slots[s].power = cs.slots[s].power * 1.25_f32
+                break
+
+    # Rotation: arrow keys + mouse horizontal delta
+    let rot_speed: f32 = 2.4_f32
+    if input.key_down(KEY_LEFT):
+        cs.yaw = cs.yaw - rot_speed * dt
+    if input.key_down(KEY_RIGHT):
+        cs.yaw = cs.yaw + rot_speed * dt
+    let md: vec2 = input.mouse_delta()
+    if math.abs(md.x) > 0.1_f32 and math.abs(md.x) < 120.0_f32:
+        cs.yaw = cs.yaw + md.x * 0.004_f32
+
+    # Movement + wall-sliding
+    let dir_x: f32 = math.cos(cs.yaw)
+    let dir_y: f32 = math.sin(cs.yaw)
+    let right_x: f32 = -dir_y
+    let right_y: f32 = dir_x
+
+    let mut move_x: f32 = 0.0_f32
+    let mut move_y: f32 = 0.0_f32
+    if input.key_down(KEY_W):
+        move_x = move_x + dir_x
+        move_y = move_y + dir_y
+    if input.key_down(KEY_S):
+        move_x = move_x - dir_x
+        move_y = move_y - dir_y
+    if input.key_down(KEY_D):
+        move_x = move_x + right_x
+        move_y = move_y + right_y
+    if input.key_down(KEY_A):
+        move_x = move_x - right_x
+        move_y = move_y - right_y
+
+    let mlen: f32 = math.sqrt(move_x * move_x + move_y * move_y)
+    if mlen > 0.01_f32:
+        let move_speed: f32 = 4.2_f32
+        let nx: f32 = (move_x / mlen) * move_speed * dt
+        let ny: f32 = (move_y / mlen) * move_speed * dt
+        if combat_can_walk(dmap, cs.px + nx, cs.py):
+            cs.px = cs.px + nx
+        if combat_can_walk(dmap, cs.px, cs.py + ny):
+            cs.py = cs.py + ny
+        cs.walk_bob = cs.walk_bob + dt * 9.0_f32
+
+    if input.mouse_down(0) or input.key_down(KEY_SPACE):
+        combat_fire_weapon(cs, dmap, reg, eng)
+
+fn combat_sim_tick(cs: ptr[CombatState], dmap: ptr[DungeonMap], reg: ptr[ModRegistry], eng: ptr[EngineState], dt: f32):
+    cs.total_time = cs.total_time + dt
+    if cs.fire_cooldown > 0.0_f32:
+        cs.fire_cooldown = cs.fire_cooldown - dt
+    if cs.recoil_timer > 0.0_f32:
+        cs.recoil_timer = cs.recoil_timer - dt
+    if cs.muzzle_timer > 0.0_f32:
+        cs.muzzle_timer = cs.muzzle_timer - dt
+    if cs.hit_marker_timer > 0.0_f32:
+        cs.hit_marker_timer = cs.hit_marker_timer - dt
+    if cs.invuln_timer > 0.0_f32:
+        cs.invuln_timer = cs.invuln_timer - dt
+    if cs.carbine_heat > 0.0_f32:
+        cs.carbine_heat = cs.carbine_heat - 0.35_f32 * dt
+        if cs.carbine_heat < 0.0_f32:
+            cs.carbine_heat = 0.0_f32
+
+    for i in 0..MAX_PARTICLES:
+        if cs.particles[i].active == (0 as u8):
+            continue
+        cs.particles[i].life = cs.particles[i].life - dt
+        if cs.particles[i].life <= 0.0_f32:
+            cs.particles[i].active = 0 as u8
+            continue
+        cs.particles[i].x = cs.particles[i].x + cs.particles[i].vx * dt
+        cs.particles[i].y = cs.particles[i].y + cs.particles[i].vy * dt
+        cs.particles[i].z = cs.particles[i].z + cs.particles[i].vz * dt
+        cs.particles[i].vz = cs.particles[i].vz - 4.5_f32 * dt
+
+    # Passive aether regen
+    cs.aether = cs.aether + 2.5_f32 * dt
+    if cs.aether > cs.max_aether:
+        cs.aether = cs.max_aether
+
+    for s in 0..3:
+        if cs.slots[s].cooldown_left > 0.0_f32:
+            cs.slots[s].cooldown_left = cs.slots[s].cooldown_left - dt
+            if cs.slots[s].cooldown_left < 0.0_f32:
+                cs.slots[s].cooldown_left = 0.0_f32
+
+    if combat_find_aim_enemy(cs, dmap, 18.0_f32) >= 0:
+        cs.aim_on_enemy = 1 as u8
+    else:
+        cs.aim_on_enemy = 0 as u8
+
+    # Update projectiles & AoE detonation
+    for i in 0..MAX_PROJECTILES:
+        if cs.projectiles[i].active == (0 as u8):
+            continue
+        cs.projectiles[i].life = cs.projectiles[i].life - dt
+        let nx: f32 = cs.projectiles[i].x + cs.projectiles[i].vx * dt
+        let ny: f32 = cs.projectiles[i].y + cs.projectiles[i].vy * dt
+
+        let mut hit: bool = dmap_is_solid(dmap, nx as i32, ny as i32) or cs.projectiles[i].life <= 0.0_f32
+        if not hit and cs.projectiles[i].is_enemy == (0 as u8):
+            for e in 0..cs.enemy_count:
+                if cs.enemies[e].active != (1 as u8):
+                    continue
+                let dx: f32 = cs.enemies[e].x - nx
+                let dy: f32 = cs.enemies[e].y - ny
+                if (dx * dx + dy * dy) < 0.35_f32:
+                    hit = true
+                    break
+        elif not hit and cs.projectiles[i].is_enemy != (0 as u8):
+            let dx: f32 = cs.px - nx
+            let dy: f32 = cs.py - ny
+            if (dx * dx + dy * dy) < 0.30_f32:
+                hit = true
+                if cs.invuln_timer <= 0.0_f32:
+                    cs.hp = cs.hp - cs.projectiles[i].damage
+
+        if hit:
+            cs.projectiles[i].active = 0 as u8
+            if cs.projectiles[i].is_enemy == (0 as u8):
+                for e in 0..cs.enemy_count:
+                    if cs.enemies[e].active != (1 as u8):
+                        continue
+                    let dx: f32 = cs.enemies[e].x - nx
+                    let dy: f32 = cs.enemies[e].y - ny
+                    if (dx * dx + dy * dy) <= (2.2_f32 * 2.2_f32):
+                        combat_damage_enemy(cs, dmap, reg, eng, e, cs.projectiles[i].damage)
+        else:
+            cs.projectiles[i].x = nx
+            cs.projectiles[i].y = ny
+
+    # Update enemies (chase, DoT, melee & ranged Acolyte attack)
+    for i in 0..cs.enemy_count:
+        if cs.enemies[i].active != (1 as u8):
+            continue
+        if cs.enemies[i].hurt_timer > 0.0_f32:
+            cs.enemies[i].hurt_timer = cs.enemies[i].hurt_timer - dt
+        if cs.enemies[i].attack_cd > 0.0_f32:
+            cs.enemies[i].attack_cd = cs.enemies[i].attack_cd - dt
+
+        if cs.enemies[i].dot_timer > 0.0_f32:
+            cs.enemies[i].dot_timer = cs.enemies[i].dot_timer - dt
+            combat_damage_enemy(cs, dmap, reg, eng, i, 12.0_f32 * dt)
+            if cs.enemies[i].active != (1 as u8):
+                continue
+
+        let dx: f32 = cs.px - cs.enemies[i].x
+        let dy: f32 = cs.py - cs.enemies[i].y
+        let dist: f32 = math.sqrt(dx * dx + dy * dy)
+        if cs.enemies[i].kind == (1 as u8) and dist < 8.0_f32 and dist > 2.5_f32 and cs.enemies[i].attack_cd <= 0.0_f32:
+            if combat_has_los(dmap, cs.enemies[i].x, cs.enemies[i].y, cs.px, cs.py):
+                cs.enemies[i].attack_cd = 1.8_f32
+                for p in 0..MAX_PROJECTILES:
+                    if cs.projectiles[p].active == (0 as u8):
+                        cs.projectiles[p].active = 1 as u8
+                        cs.projectiles[p].is_enemy = 1 as u8
+                        cs.projectiles[p].x = cs.enemies[i].x
+                        cs.projectiles[p].y = cs.enemies[i].y
+                        cs.projectiles[p].vx = (dx / dist) * 5.0_f32
+                        cs.projectiles[p].vy = (dy / dist) * 5.0_f32
+                        cs.projectiles[p].life = 2.5_f32
+                        cs.projectiles[p].damage = 8.0_f32
+                        break
+        elif dist > 0.85_f32 and dist < 11.0_f32:
+            let step_x: f32 = (dx / dist) * cs.enemies[i].speed * dt
+            let step_y: f32 = (dy / dist) * cs.enemies[i].speed * dt
+            if not dmap_is_solid(dmap, (cs.enemies[i].x + step_x) as i32, cs.enemies[i].y as i32):
+                cs.enemies[i].x = cs.enemies[i].x + step_x
+            if not dmap_is_solid(dmap, cs.enemies[i].x as i32, (cs.enemies[i].y + step_y) as i32):
+                cs.enemies[i].y = cs.enemies[i].y + step_y
+        elif dist <= 1.15_f32 and cs.enemies[i].attack_cd <= 0.0_f32:
+            cs.enemies[i].attack_cd = 1.0_f32
+            if cs.invuln_timer <= 0.0_f32:
+                cs.hp = cs.hp - 10.0_f32
+                if cs.hp <= 0.0_f32:
+                    cs.hp = cs.max_hp
+                    cs.px = dmap.spawn_x
+                    cs.py = dmap.spawn_y
+                    event_bus_push(&eng.bus, EVENT_PLAYER_DIED, 0 as u32, 0 as u32, 0.0_f32)
+
+    # Pickup loot modules on proximity
+    for i in 0..cs.loot_count:
+        if cs.loot[i].active == (0 as u8):
+            continue
+        let dx: f32 = cs.loot[i].x - cs.px
+        let dy: f32 = cs.loot[i].y - cs.py
+        if (dx * dx + dy * dy) < (0.95_f32 * 0.95_f32):
+            cs.loot[i].active = 0 as u8
+            let mut target_slot: i32 = -1
+            for s in 0..3:
+                if cs.slots[s].module_id == (0 as u32):
+                    target_slot = s
+                    break
+            if target_slot < 0:
+                target_slot = cs.next_replace_slot
+                cs.next_replace_slot = (cs.next_replace_slot + 1) % 3
+
+            cs.slots[target_slot].module_id = cs.loot[i].module_id
+            cs.slots[target_slot].kind = cs.loot[i].kind
+            cs.slots[target_slot].cooldown_max = cs.loot[i].cooldown
+            cs.slots[target_slot].cooldown_left = 0.0_f32
+            cs.slots[target_slot].mana_cost = cs.loot[i].mana_cost
+            cs.slots[target_slot].power = cs.loot[i].power
+            event_bus_push(&eng.bus, EVENT_MODULE_EQUIPPED, target_slot as u32, cs.loot[i].module_id, cs.loot[i].kind as f32)

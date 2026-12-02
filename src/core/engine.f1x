@@ -1,0 +1,162 @@
+import gfx
+import "ecs.f1x"
+
+const FIXED_DT: f32 = 1.0_f32 / 60.0_f32
+const MAX_FRAME_DT: f32 = 0.25_f32
+const MAX_EVENTS: i32 = 128
+
+const EVENT_NONE: u32 = 0
+const EVENT_ENTITY_CREATED: u32 = 1
+const EVENT_ENTITY_DESTROYED: u32 = 2
+const EVENT_WALL_BOUNCE: u32 = 3
+const EVENT_PIPE_OVERLOAD: u32 = 4
+const EVENT_PLANT_MUTATED: u32 = 5
+const EVENT_ITEM_CRAFTED: u32 = 6
+const EVENT_PLANT_HARVESTED: u32 = 7
+const EVENT_ENEMY_KILLED: u32 = 8
+const EVENT_MODULE_DROPPED: u32 = 9
+const EVENT_MODULE_EQUIPPED: u32 = 10
+const EVENT_PLAYER_DIED: u32 = 11
+const EVENT_ITEM_STORED_ARMORY: u32 = 12
+
+const GAME_MODE_FARM: u8 = 0
+const GAME_MODE_COMBAT: u8 = 1
+
+struct EventBus:
+    event_type: arr[u32, 128]
+    entity_a: arr[u32, 128]
+    entity_b: arr[u32, 128]
+    value: arr[f32, 128]
+    head: u32 = 0
+    tail: u32 = 0
+    count: u32 = 0
+
+struct EngineState:
+    accumulator: f32 = 0.0_f32
+    tick_count: u64 = 0
+    screen_w: f32 = 800.0_f32
+    screen_h: f32 = 600.0_f32
+    game_mode: u8 = 0
+    bus: EventBus
+
+fn event_bus_init(bus: ptr[EventBus]):
+    bus.head = 0 as u32
+    bus.tail = 0 as u32
+    bus.count = 0 as u32
+    for i in 0..MAX_EVENTS:
+        bus.event_type[i] = EVENT_NONE
+        bus.entity_a[i] = 0 as u32
+        bus.entity_b[i] = 0 as u32
+        bus.value[i] = 0.0_f32
+
+fn event_bus_push(bus: ptr[EventBus], event_type: u32, entity_a: u32, entity_b: u32, value: f32):
+    let idx: i32 = bus.tail as i32
+    bus.event_type[idx] = event_type
+    bus.entity_a[idx] = entity_a
+    bus.entity_b[idx] = entity_b
+    bus.value[idx] = value
+
+    bus.tail = ((bus.tail + (1 as u32)) % (MAX_EVENTS as u32))
+    if bus.count < (MAX_EVENTS as u32):
+        bus.count = bus.count + (1 as u32)
+    else:
+        # Ring buffer full: overwrite oldest event and advance head
+        bus.head = ((bus.head + (1 as u32)) % (MAX_EVENTS as u32))
+
+fn event_bus_clear(bus: ptr[EventBus]):
+    bus.head = 0 as u32
+    bus.tail = 0 as u32
+    bus.count = 0 as u32
+
+fn engine_init(eng: ptr[EngineState], screen_w: f32, screen_h: f32):
+    eng.accumulator = 0.0_f32
+    eng.tick_count = 0 as u64
+    eng.screen_w = screen_w
+    eng.screen_h = screen_h
+    event_bus_init(&eng.bus)
+
+fn unpack_rgba(packed: u32) -> vec4:
+    let r: i32 = ((packed >> (24 as u32)) & (255 as u32)) as i32
+    let g: i32 = ((packed >> (16 as u32)) & (255 as u32)) as i32
+    let b: i32 = ((packed >> (8 as u32)) & (255 as u32)) as i32
+    let a: i32 = (packed & (255 as u32)) as i32
+    return gfx.rgba(r, g, b, a)
+
+fn sim_tick(world: ptr[World], eng: ptr[EngineState], dt: f32):
+    let limit: i32 = world.next_index as i32
+    for i in 0..limit:
+        if world.alive[i] == (0 as u8):
+            continue
+        let mask: u32 = world.component_mask[i]
+        if (mask & COMP_TRANSFORM) == (0 as u32):
+            continue
+
+        let mut x: f32 = world.tx_x[i] + world.tx_vx[i] * dt
+        let mut y: f32 = world.tx_y[i] + world.tx_vy[i] * dt
+        let mut vx: f32 = world.tx_vx[i]
+        let mut vy: f32 = world.tx_vy[i]
+
+        let mut w: f32 = 0.0_f32
+        let mut h: f32 = 0.0_f32
+        if (mask & COMP_RENDER_BOX) != (0 as u32):
+            w = world.rb_w[i]
+            h = world.rb_h[i]
+
+        let max_x: f32 = eng.screen_w - w
+        let max_y: f32 = eng.screen_h - h
+
+        if x < 0.0_f32:
+            x = 0.0_f32
+            if vx < 0.0_f32:
+                vx = -vx
+        elif x > max_x:
+            x = max_x
+            if vx > 0.0_f32:
+                vx = -vx
+
+        if y < 0.0_f32:
+            y = 0.0_f32
+            if vy < 0.0_f32:
+                vy = -vy
+        elif y > max_y:
+            y = max_y
+            if vy > 0.0_f32:
+                vy = -vy
+
+        world.tx_x[i] = x
+        world.tx_y[i] = y
+        world.tx_vx[i] = vx
+        world.tx_vy[i] = vy
+
+    eng.tick_count = eng.tick_count + (1 as u64)
+
+fn engine_step(world: ptr[World], eng: ptr[EngineState], raw_dt: f32) -> i32:
+    let mut dt: f32 = raw_dt
+    if dt < 0.0_f32:
+        dt = 0.0_f32
+    elif dt > MAX_FRAME_DT:
+        dt = MAX_FRAME_DT
+
+    let mut ticks: i32 = 0
+    eng.accumulator = eng.accumulator + dt
+    while eng.accumulator >= FIXED_DT:
+        sim_tick(world, eng, FIXED_DT)
+        eng.accumulator = eng.accumulator - FIXED_DT
+        ticks = ticks + 1
+    return ticks
+
+fn render_frame(world: ptr[World], win: ptr[void]):
+    win.clear(gfx.rgb(16, 20, 28))
+
+    let limit: i32 = world.next_index as i32
+    for i in 0..limit:
+        if world.alive[i] == (0 as u8):
+            continue
+        let mask: u32 = world.component_mask[i]
+        if (mask & COMP_TRANSFORM) == (0 as u32):
+            continue
+        if (mask & COMP_RENDER_BOX) == (0 as u32):
+            continue
+
+        let col: vec4 = unpack_rgba(world.rb_color[i])
+        win.draw_rect(world.tx_x[i], world.tx_y[i], world.rb_w[i], world.rb_h[i], col, 2.0_f32)

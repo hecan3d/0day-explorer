@@ -1,0 +1,308 @@
+import "../core/ecs.f1x"
+import "../core/engine.f1x"
+
+const GRID_W: i32 = 24
+const GRID_H: i32 = 16
+const GRID_CELLS: i32 = 384
+const TILE_SIZE: f32 = 32.0_f32
+
+const TILE_EMPTY: u8 = 0
+const TILE_MANIFOLD_SOURCE: u8 = 1
+const TILE_PIPE: u8 = 2
+const TILE_VALVE: u8 = 3
+const TILE_PLANTER: u8 = 4
+const TILE_PRESS: u8 = 5
+const TILE_CONVEYOR: u8 = 6
+const TILE_CRYO_UNIT: u8 = 7
+const TILE_HEATER: u8 = 8
+const TILE_ARMORY: u8 = 9
+
+const SPECTRUM_OFF: u8 = 0
+const SPECTRUM_UV: u8 = 1
+const SPECTRUM_IR: u8 = 2
+const SPECTRUM_AETHER: u8 = 3
+
+const DIR_NONE: u8 = 0
+const DIR_N: u8 = 1
+const DIR_E: u8 = 2
+const DIR_S: u8 = 3
+const DIR_W: u8 = 4
+
+const ITEM_NONE: u32 = 0
+const ITEM_CONDENSATE: u32 = 101
+const ITEM_PULSE_CELLS: u32 = 102
+const ITEM_COOLANT_CHARGE: u32 = 103
+const ITEM_MED_STIM: u32 = 104
+const ITEM_VOID_CORE: u32 = 105
+
+const MAX_PRESSURE: f32 = 150.0_f32
+const SOURCE_PRESSURE_BASE: f32 = 75.0_f32
+const SOURCE_PRESSURE_BOOSTED: f32 = 140.0_f32
+const OVERLOAD_THRESHOLD: f32 = 130.0_f32
+
+struct GridCell:
+    tile_type: u8 = 0
+    valve_open: u8 = 1
+    lamp_mode: u8 = 0
+    conveyor_dir: u8 = 2
+    uv_light: f32 = 0.0_f32
+    mana_pressure: f32 = 0.0_f32
+    next_pressure: f32 = 0.0_f32
+    temperature: f32 = 20.0_f32
+    toxicity: f32 = 0.0_f32
+    conveyor_item: u32 = 0
+    conveyor_timer: f32 = 0.0_f32
+    overload_cooldown: f32 = 0.0_f32
+    entity_ref: EntityId
+
+struct ArmoryBuffer:
+    condensate: u32 = 0
+    pulse_cells: u32 = 0
+    coolant_charges: u32 = 0
+    med_stims: u32 = 0
+    void_cores: u32 = 0
+    void_seeds: u32 = 0
+
+struct FarmGrid:
+    cells: arr[GridCell, 384]
+    armory: ArmoryBuffer
+    origin_x: f32 = 16.0_f32
+    origin_y: f32 = 112.0_f32
+
+fn grid_in_bounds(x: i32, y: i32) -> bool:
+    return x >= 0 and x < GRID_W and y >= 0 and y < GRID_H
+
+fn grid_idx(x: i32, y: i32) -> i32:
+    return y * GRID_W + x
+
+fn grid_is_conductive(tile_type: u8, valve_open: u8) -> bool:
+    if tile_type == TILE_EMPTY or tile_type == TILE_CONVEYOR or tile_type == TILE_ARMORY:
+        return false
+    if tile_type == TILE_VALVE and valve_open == (0 as u8):
+        return false
+    return true
+
+fn grid_flow_rate(tile_type: u8, valve_open: u8) -> f32:
+    if tile_type == TILE_PIPE:
+        return 1.0_f32
+    if tile_type == TILE_VALVE:
+        if valve_open != (0 as u8):
+            return 0.5_f32
+        return 0.0_f32
+    if tile_type == TILE_MANIFOLD_SOURCE:
+        return 1.0_f32
+    if tile_type == TILE_PLANTER or tile_type == TILE_PRESS or tile_type == TILE_CRYO_UNIT or tile_type == TILE_HEATER:
+        return 0.8_f32
+    return 0.0_f32
+
+fn grid_init(grid: ptr[FarmGrid]):
+    grid.origin_x = 16.0_f32
+    grid.origin_y = 112.0_f32
+    grid.armory.condensate = 0 as u32
+    grid.armory.pulse_cells = 0 as u32
+    grid.armory.coolant_charges = 0 as u32
+    grid.armory.med_stims = 0 as u32
+    grid.armory.void_cores = 0 as u32
+    grid.armory.void_seeds = 0 as u32
+    for i in 0..GRID_CELLS:
+        grid.cells[i].tile_type = TILE_EMPTY
+        grid.cells[i].valve_open = 1 as u8
+        grid.cells[i].lamp_mode = SPECTRUM_OFF
+        grid.cells[i].conveyor_dir = DIR_E
+        grid.cells[i].uv_light = 0.0_f32
+        grid.cells[i].mana_pressure = 0.0_f32
+        grid.cells[i].next_pressure = 0.0_f32
+        grid.cells[i].temperature = 20.0_f32
+        grid.cells[i].toxicity = 0.0_f32
+        grid.cells[i].conveyor_item = ITEM_NONE
+        grid.cells[i].conveyor_timer = 0.0_f32
+        grid.cells[i].overload_cooldown = 0.0_f32
+        grid.cells[i].entity_ref = EntityId(index = INVALID_ENTITY_INDEX, generation = 0 as u32)
+
+fn grid_has_neighbor_type(grid: ptr[FarmGrid], x: i32, y: i32, target: u8) -> bool:
+    if grid_in_bounds(x - 1, y) and grid.cells[grid_idx(x - 1, y)].tile_type == target:
+        return true
+    if grid_in_bounds(x + 1, y) and grid.cells[grid_idx(x + 1, y)].tile_type == target:
+        return true
+    if grid_in_bounds(x, y - 1) and grid.cells[grid_idx(x, y - 1)].tile_type == target:
+        return true
+    if grid_in_bounds(x, y + 1) and grid.cells[grid_idx(x, y + 1)].tile_type == target:
+        return true
+    return false
+
+fn grid_armory_deposit(grid: ptr[FarmGrid], eng: ptr[EngineState], item_id: u32):
+    if item_id == ITEM_CONDENSATE:
+        grid.armory.condensate = grid.armory.condensate + (1 as u32)
+    elif item_id == ITEM_PULSE_CELLS:
+        grid.armory.pulse_cells = grid.armory.pulse_cells + (10 as u32)
+    elif item_id == ITEM_COOLANT_CHARGE:
+        grid.armory.coolant_charges = grid.armory.coolant_charges + (1 as u32)
+    elif item_id == ITEM_MED_STIM:
+        grid.armory.med_stims = grid.armory.med_stims + (1 as u32)
+    elif item_id == ITEM_VOID_CORE or item_id == (6 as u32):
+        grid.armory.void_cores = grid.armory.void_cores + (1 as u32)
+    event_bus_push(&eng.bus, EVENT_ITEM_STORED_ARMORY, item_id, 1 as u32, 1.0_f32)
+
+fn grid_sim_tick(grid: ptr[FarmGrid], world: ptr[World], eng: ptr[EngineState], dt: f32):
+    # Pass 1: mana pressure equalization
+    for y in 0..GRID_H:
+        for x in 0..GRID_W:
+            let idx: i32 = grid_idx(x, y)
+            let tt: u8 = grid.cells[idx].tile_type
+
+            if tt == TILE_EMPTY or tt == TILE_CONVEYOR or tt == TILE_ARMORY:
+                grid.cells[idx].next_pressure = 0.0_f32
+                continue
+
+            if tt == TILE_MANIFOLD_SOURCE:
+                let mut target_p: f32 = SOURCE_PRESSURE_BASE
+                if grid_has_neighbor_type(grid, x, y, TILE_MANIFOLD_SOURCE):
+                    target_p = SOURCE_PRESSURE_BOOSTED
+                grid.cells[idx].next_pressure = target_p
+                continue
+
+            let self_rate: f32 = grid_flow_rate(tt, grid.cells[idx].valve_open)
+            let cur_p: f32 = grid.cells[idx].mana_pressure
+            if self_rate <= 0.0_f32:
+                grid.cells[idx].next_pressure = cur_p
+                continue
+
+            let mut delta_sum: f32 = 0.0_f32
+            let mut active_sources: i32 = 0
+
+            if grid_in_bounds(x - 1, y):
+                let nidx: i32 = grid_idx(x - 1, y)
+                let nt: u8 = grid.cells[nidx].tile_type
+                let nrate: f32 = grid_flow_rate(nt, grid.cells[nidx].valve_open)
+                if nrate > 0.0_f32:
+                    let mut cond: f32 = self_rate
+                    if nrate < cond:
+                        cond = nrate
+                    delta_sum = delta_sum + (grid.cells[nidx].mana_pressure - cur_p) * cond
+                    if nt == TILE_MANIFOLD_SOURCE:
+                        active_sources = active_sources + 1
+
+            if grid_in_bounds(x + 1, y):
+                let nidx: i32 = grid_idx(x + 1, y)
+                let nt: u8 = grid.cells[nidx].tile_type
+                let nrate: f32 = grid_flow_rate(nt, grid.cells[nidx].valve_open)
+                if nrate > 0.0_f32:
+                    let mut cond: f32 = self_rate
+                    if nrate < cond:
+                        cond = nrate
+                    delta_sum = delta_sum + (grid.cells[nidx].mana_pressure - cur_p) * cond
+                    if nt == TILE_MANIFOLD_SOURCE:
+                        active_sources = active_sources + 1
+
+            if grid_in_bounds(x, y - 1):
+                let nidx: i32 = grid_idx(x, y - 1)
+                let nt: u8 = grid.cells[nidx].tile_type
+                let nrate: f32 = grid_flow_rate(nt, grid.cells[nidx].valve_open)
+                if nrate > 0.0_f32:
+                    let mut cond: f32 = self_rate
+                    if nrate < cond:
+                        cond = nrate
+                    delta_sum = delta_sum + (grid.cells[nidx].mana_pressure - cur_p) * cond
+                    if nt == TILE_MANIFOLD_SOURCE:
+                        active_sources = active_sources + 1
+
+            if grid_in_bounds(x, y + 1):
+                let nidx: i32 = grid_idx(x, y + 1)
+                let nt: u8 = grid.cells[nidx].tile_type
+                let nrate: f32 = grid_flow_rate(nt, grid.cells[nidx].valve_open)
+                if nrate > 0.0_f32:
+                    let mut cond: f32 = self_rate
+                    if nrate < cond:
+                        cond = nrate
+                    delta_sum = delta_sum + (grid.cells[nidx].mana_pressure - cur_p) * cond
+                    if nt == TILE_MANIFOLD_SOURCE:
+                        active_sources = active_sources + 1
+
+            let mut np: f32 = cur_p + delta_sum * (12.0_f32 * dt)
+            if active_sources >= 2 and np < 110.0_f32:
+                np = np + (25.0_f32 * dt)
+            if np < 0.0_f32:
+                np = 0.0_f32
+            elif np > MAX_PRESSURE:
+                np = MAX_PRESSURE
+            grid.cells[idx].next_pressure = np
+
+    # Pass 2: commit pressure, ambient temperature drift, and overload events
+    for i in 0..GRID_CELLS:
+        let np: f32 = grid.cells[i].next_pressure
+        grid.cells[i].mana_pressure = np
+
+        # Ambient temperature drift toward 20.0 C
+        let cur_t: f32 = grid.cells[i].temperature
+        let mut nt: f32 = cur_t + (20.0_f32 - cur_t) * (0.25_f32 * dt)
+        if grid.cells[i].tile_type == TILE_PLANTER and grid.cells[i].lamp_mode == SPECTRUM_IR:
+            nt = nt + 12.0_f32 * dt
+        if nt < -20.0_f32:
+            nt = -20.0_f32
+        elif nt > 100.0_f32:
+            nt = 100.0_f32
+        grid.cells[i].temperature = nt
+
+        if grid.cells[i].overload_cooldown > 0.0_f32:
+            grid.cells[i].overload_cooldown = grid.cells[i].overload_cooldown - dt
+            if grid.cells[i].overload_cooldown < 0.0_f32:
+                grid.cells[i].overload_cooldown = 0.0_f32
+
+        if (grid.cells[i].tile_type == TILE_PIPE or grid.cells[i].tile_type == TILE_VALVE) and np > OVERLOAD_THRESHOLD:
+            if grid.cells[i].overload_cooldown <= 0.0_f32:
+                grid.cells[i].overload_cooldown = 2.0_f32
+                event_bus_push(&eng.bus, EVENT_PIPE_OVERLOAD, i as u32, 0 as u32, np)
+
+    # Pass 3: Cryo-Unit & Heater climate aura + Conveyor item transport (every 0.5s)
+    for y in 0..GRID_H:
+        for x in 0..GRID_W:
+            let idx: i32 = grid_idx(x, y)
+            let tt: u8 = grid.cells[idx].tile_type
+
+            if tt == TILE_CRYO_UNIT and grid.cells[idx].mana_pressure >= 10.0_f32:
+                grid.cells[idx].mana_pressure = grid.cells[idx].mana_pressure - 4.0_f32 * dt
+                for dy in -2..=2:
+                    for dx in -2..=2:
+                        if grid_in_bounds(x + dx, y + dy):
+                            let c2: i32 = grid_idx(x + dx, y + dy)
+                            grid.cells[c2].temperature = grid.cells[c2].temperature + (0.0_f32 - grid.cells[c2].temperature) * (2.5_f32 * dt)
+            elif tt == TILE_HEATER and grid.cells[idx].mana_pressure >= 5.0_f32:
+                grid.cells[idx].mana_pressure = grid.cells[idx].mana_pressure - 2.0_f32 * dt
+                for dy in -2..=2:
+                    for dx in -2..=2:
+                        if grid_in_bounds(x + dx, y + dy):
+                            let c2: i32 = grid_idx(x + dx, y + dy)
+                            grid.cells[c2].temperature = grid.cells[c2].temperature + (60.0_f32 - grid.cells[c2].temperature) * (2.5_f32 * dt)
+            elif tt == TILE_CONVEYOR and grid.cells[idx].conveyor_item != ITEM_NONE:
+                grid.cells[idx].conveyor_timer = grid.cells[idx].conveyor_timer + dt
+                if grid.cells[idx].conveyor_timer >= 0.5_f32:
+                    grid.cells[idx].conveyor_timer = 0.0_f32
+                    let mut nx: i32 = x
+                    let mut ny: i32 = y
+                    if grid.cells[idx].conveyor_dir == DIR_N:
+                        ny = y - 1
+                    elif grid.cells[idx].conveyor_dir == DIR_E:
+                        nx = x + 1
+                    elif grid.cells[idx].conveyor_dir == DIR_S:
+                        ny = y + 1
+                    elif grid.cells[idx].conveyor_dir == DIR_W:
+                        nx = x - 1
+
+                    if grid_in_bounds(nx, ny):
+                        let nidx: i32 = grid_idx(nx, ny)
+                        let ntt: u8 = grid.cells[nidx].tile_type
+                        let item: u32 = grid.cells[idx].conveyor_item
+                        if ntt == TILE_CONVEYOR and grid.cells[nidx].conveyor_item == ITEM_NONE:
+                            grid.cells[nidx].conveyor_item = item
+                            grid.cells[idx].conveyor_item = ITEM_NONE
+                        elif ntt == TILE_ARMORY:
+                            grid_armory_deposit(grid, eng, item)
+                            grid.cells[idx].conveyor_item = ITEM_NONE
+                        elif ntt == TILE_PRESS:
+                            let peid = EntityId(index: grid.cells[nidx].entity_ref.index, generation: grid.cells[nidx].entity_ref.generation)
+                            if entity_is_alive(world, peid):
+                                let pei: i32 = peid.index as i32
+                                if world.pr_input_count[pei] == (0 as u32) or world.pr_input_item_id[pei] == item:
+                                    world.pr_input_item_id[pei] = item
+                                    world.pr_input_count[pei] = world.pr_input_count[pei] + (1 as u32)
+                                    grid.cells[idx].conveyor_item = ITEM_NONE

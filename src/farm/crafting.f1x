@@ -1,0 +1,112 @@
+import "../core/ecs.f1x"
+import "../core/engine.f1x"
+import "../core/api.f1x"
+import "../core/mod_loader.f1x"
+import "grid_network.f1x"
+
+const PRESS_MIN_MANA: f32 = 20.0_f32
+
+fn crafting_find_recipe_idx(reg: ptr[ModRegistry], input_item_id: u32) -> i32:
+    if (reg as u64) == (0 as u64):
+        return -1
+    let count: i32 = reg.recipe_count as i32
+    for i in 0..count:
+        if reg.recipes[i].input_item_id == input_item_id:
+            return i
+    return -1
+
+fn crafting_place_press(world: ptr[World], grid: ptr[FarmGrid], tx: i32, ty: i32) -> EntityId:
+    if not grid_in_bounds(tx, ty):
+        return EntityId(index = INVALID_ENTITY_INDEX, generation = 0 as u32)
+    let cidx: i32 = grid_idx(tx, ty)
+    grid.cells[cidx].tile_type = TILE_PRESS
+    let eid = EntityId()
+    entity_create_into(world, &eid)
+    if not entity_is_alive(world, eid):
+        return eid
+    entity_add_processor_slot(world, eid, tx, ty)
+    grid.cells[cidx].entity_ref.index = eid.index
+    grid.cells[cidx].entity_ref.generation = eid.generation
+    return eid
+
+fn crafting_insert_item(world: ptr[World], grid: ptr[FarmGrid], tx: i32, ty: i32, item_id: u32, count: u32) -> bool:
+    if not grid_in_bounds(tx, ty) or count == (0 as u32):
+        return false
+    let cidx: i32 = grid_idx(tx, ty)
+    if grid.cells[cidx].tile_type != TILE_PRESS:
+        return false
+    let eid = EntityId(index: grid.cells[cidx].entity_ref.index, generation: grid.cells[cidx].entity_ref.generation)
+    if not entity_is_alive(world, eid):
+        return false
+    let ei: i32 = eid.index as i32
+    if world.pr_input_count[ei] > (0 as u32) and world.pr_input_item_id[ei] != item_id:
+        return false
+    world.pr_input_item_id[ei] = item_id
+    world.pr_input_count[ei] = world.pr_input_count[ei] + count
+    return true
+
+fn crafting_tick(world: ptr[World], grid: ptr[FarmGrid], reg: ptr[ModRegistry], eng: ptr[EngineState], dt: f32):
+    let limit: i32 = world.next_index as i32
+    for i in 0..limit:
+        if world.alive[i] == (0 as u8):
+            continue
+        if (world.component_mask[i] & COMP_PROCESSOR_SLOT) == (0 as u32):
+            continue
+        if world.pr_input_count[i] == (0 as u32):
+            continue
+
+        let tx: i32 = world.pr_tile_x[i]
+        let ty: i32 = world.pr_tile_y[i]
+        if not grid_in_bounds(tx, ty):
+            continue
+        let cidx: i32 = grid_idx(tx, ty)
+        let pressure: f32 = grid.cells[cidx].mana_pressure
+        if pressure < PRESS_MIN_MANA:
+            continue
+
+        let ridx: i32 = crafting_find_recipe_idx(reg, world.pr_input_item_id[i])
+        if ridx < 0:
+            continue
+
+        let craft_time: f32 = reg.recipes[ridx].craft_time
+        let out_item: u32 = reg.recipes[ridx].output_item_id
+        world.pr_active_recipe_id[i] = reg.recipes[ridx].id
+
+        let mut next_p: f32 = pressure - (6.0_f32 * dt)
+        if next_p < 0.0_f32:
+            next_p = 0.0_f32
+        grid.cells[cidx].mana_pressure = next_p
+
+        let mut prog_step: f32 = dt
+        if craft_time > 0.01_f32:
+            prog_step = dt / craft_time
+        world.pr_craft_progress[i] = world.pr_craft_progress[i] + prog_step
+
+        if world.pr_craft_progress[i] >= 1.0_f32:
+            world.pr_craft_progress[i] = 0.0_f32
+            world.pr_input_count[i] = world.pr_input_count[i] - (1 as u32)
+            world.pr_output_item_id[i] = out_item
+            world.pr_output_count[i] = world.pr_output_count[i] + (1 as u32)
+            event_bus_push(&eng.bus, EVENT_ITEM_CRAFTED, i as u32, out_item, world.pr_output_count[i] as f32)
+
+    # Auto-eject crafted output onto adjacent empty conveyor
+    for i in 0..limit:
+        if world.alive[i] == (0 as u8):
+            continue
+        if (world.component_mask[i] & COMP_PROCESSOR_SLOT) == (0 as u32):
+            continue
+        if world.pr_output_count[i] == (0 as u32):
+            continue
+        let tx: i32 = world.pr_tile_x[i]
+        let ty: i32 = world.pr_tile_y[i]
+        let mut ox: arr[i32, 4] = [1, 0, -1, 0]
+        let mut oy: arr[i32, 4] = [0, 1, 0, -1]
+        for k in 0..4:
+            let nx: i32 = tx + ox[k]
+            let ny: i32 = ty + oy[k]
+            if grid_in_bounds(nx, ny):
+                let nidx: i32 = grid_idx(nx, ny)
+                if grid.cells[nidx].tile_type == TILE_CONVEYOR and grid.cells[nidx].conveyor_item == ITEM_NONE:
+                    grid.cells[nidx].conveyor_item = world.pr_output_item_id[i]
+                    world.pr_output_count[i] = world.pr_output_count[i] - (1 as u32)
+                    break

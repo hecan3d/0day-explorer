@@ -1,0 +1,141 @@
+import gfx
+import input
+import math
+import mem
+import "core/ecs.f1x"
+import "core/engine.f1x"
+import "core/api.f1x"
+import "core/mod_loader.f1x"
+import "farm/grid_network.f1x"
+import "farm/botany.f1x"
+import "farm/crafting.f1x"
+import "farm/farm_ui.f1x"
+import "combat/dungeon_map.f1x"
+import "combat/combat_system.f1x"
+import "combat/sprite_atlas.f1x"
+import "combat/raycaster.f1x"
+import "combat/fps_hud.f1x"
+
+const SCREEN_W: i32 = 1280
+const SCREEN_H: i32 = 720
+const KEY_ESC: i32 = 256
+const KEY_TAB: i32 = 258
+const KEY_F5: i32 = 294
+
+fn setup_starter_sector(world: ptr[World], grid: ptr[FarmGrid]):
+    grid.cells[grid_idx(2, 7)].tile_type = TILE_MANIFOLD_SOURCE
+    grid.cells[grid_idx(3, 7)].tile_type = TILE_PIPE
+    grid.cells[grid_idx(4, 7)].tile_type = TILE_PIPE
+    grid.cells[grid_idx(5, 7)].tile_type = TILE_PLANTER
+    grid.cells[grid_idx(5, 7)].lamp_mode = SPECTRUM_UV
+    grid.cells[grid_idx(5, 7)].uv_light = 1.0_f32
+    let _seed: EntityId = botany_plant_seed(world, grid, 5, 7, 1 as u32)
+
+    # Starter conveyor -> press -> conveyor -> armory pipeline
+    grid.cells[grid_idx(5, 8)].tile_type = TILE_CONVEYOR
+    grid.cells[grid_idx(5, 8)].conveyor_dir = DIR_S
+    let _peid: EntityId = crafting_place_press(world, grid, 5, 9)
+    grid.cells[grid_idx(4, 8)].tile_type = TILE_PIPE
+    grid.cells[grid_idx(4, 9)].tile_type = TILE_PIPE
+    grid.cells[grid_idx(6, 9)].tile_type = TILE_CONVEYOR
+    grid.cells[grid_idx(6, 9)].conveyor_dir = DIR_E
+    grid.cells[grid_idx(7, 9)].tile_type = TILE_ARMORY
+
+fn mirror_bus_to_ui_log(eng: ptr[EngineState], fui: ptr[FarmUIState]):
+    let cnt: u32 = eng.bus.count
+    for k in 0..(cnt as i32):
+        let idx: i32 = ((eng.bus.head + (k as u32)) % (MAX_EVENTS as u32)) as i32
+        let ev_t: u32 = eng.bus.event_type[idx]
+        if ev_t >= EVENT_PIPE_OVERLOAD and ev_t <= EVENT_ITEM_STORED_ARMORY:
+            farm_ui_push_log(fui, ev_t, eng.bus.value[idx])
+
+fn main() -> i32:
+    # Static arena allocation at startup; zero allocations inside sim_tick
+    let ar = mem.arena_create(1024 * 1024)
+    defer ar.destroy()
+
+    let ui_ar = mem.arena_create(64 * 1024)
+    defer ui_ar.destroy()
+
+    let world: ptr[World] = ar.alloc[World](1)
+    let eng: ptr[EngineState] = ar.alloc[EngineState](1)
+    let reg: ptr[ModRegistry] = ar.alloc[ModRegistry](1)
+    let grid: ptr[FarmGrid] = ar.alloc[FarmGrid](1)
+    let fui: ptr[FarmUIState] = ar.alloc[FarmUIState](1)
+    let dmap: ptr[DungeonMap] = ar.alloc[DungeonMap](1)
+    let cs: ptr[CombatState] = ar.alloc[CombatState](1)
+    let rc: ptr[RaycasterState] = ar.alloc[RaycasterState](1)
+    let atlas: ptr[SpriteAtlas] = ar.alloc[SpriteAtlas](1)
+
+    ecs_init(world)
+    engine_init(eng, SCREEN_W as f32, SCREEN_H as f32)
+    eng.game_mode = GAME_MODE_FARM
+    mod_loader_init(world, eng, reg)
+    grid_init(grid)
+    farm_ui_init(fui)
+    math.seed(1337)
+
+    setup_starter_sector(world, grid)
+    sprite_atlas_init(atlas)
+    combat_init(cs, dmap)
+
+    mods_load_all()
+    defer mods_unload_all()
+
+    let win = gfx.Window("0day#explorer - SECTOR#07 // Farm & Rift Combat", SCREEN_W, SCREEN_H)
+    defer win.close()
+
+    while win.is_open():
+        if input.key_pressed(KEY_ESC):
+            win.close()
+            break
+
+        if input.key_pressed(KEY_F5):
+            mods_reload_all()
+
+        if input.key_pressed(KEY_TAB):
+            if eng.game_mode == GAME_MODE_FARM:
+                eng.game_mode = GAME_MODE_COMBAT
+                cs.condensate_ammo = fui.condensate_count + grid.armory.condensate
+                cs.pulse_cells = grid.armory.pulse_cells
+                cs.coolant_charges = grid.armory.coolant_charges
+                cs.med_stims = grid.armory.med_stims
+                cs.void_cores = grid.armory.void_cores
+            else:
+                eng.game_mode = GAME_MODE_FARM
+                grid.armory.condensate = cs.condensate_ammo
+                fui.condensate_count = 0 as u32
+                grid.armory.pulse_cells = cs.pulse_cells
+                grid.armory.coolant_charges = cs.coolant_charges
+                grid.armory.med_stims = cs.med_stims
+                grid.armory.void_cores = cs.void_cores
+                grid.armory.void_seeds = grid.armory.void_seeds + cs.void_seeds
+                cs.void_seeds = 0 as u32
+
+        let dt: f32 = win.delta_time()
+        if eng.game_mode == GAME_MODE_FARM:
+            farm_ui_handle_input(fui, world, grid, reg, eng)
+        else:
+            combat_handle_input(cs, dmap, reg, eng, dt)
+
+        let ticks: i32 = engine_step(world, eng, dt)
+        for t in 0..ticks:
+            if eng.game_mode == GAME_MODE_FARM:
+                grid_sim_tick(grid, world, eng, FIXED_DT)
+                botany_tick(world, grid, reg, eng, FIXED_DT)
+                crafting_tick(world, grid, reg, eng, FIXED_DT)
+                farm_ui_record_tick(fui, grid, FIXED_DT)
+            else:
+                combat_sim_tick(cs, dmap, reg, eng, FIXED_DT)
+            mods_dispatch_tick(FIXED_DT)
+        mirror_bus_to_ui_log(eng, fui)
+        mods_flush_events()
+
+        ui_ar.reset()
+        if eng.game_mode == GAME_MODE_FARM:
+            farm_ui_render(fui, world, grid, reg, win, ui_ar)
+        else:
+            fps_hud_render(cs, dmap, rc, atlas, fui, reg, win, ui_ar)
+        win.present()
+
+    return 0

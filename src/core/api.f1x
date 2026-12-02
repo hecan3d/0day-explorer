@@ -1,0 +1,47 @@
+import "ecs.f1x"
+
+const API_VERSION: u32 = 1
+
+struct PlantDef:
+    id: u32 = 0
+    name: *u8
+    req_mana_pressure: f32 = 0.0_f32
+    growth_rate: f32 = 0.0_f32
+    mutation_target_id: u32 = 0
+    mutation_threshold: f32 = 0.0_f32
+    min_temp: f32 = -20.0_f32
+    max_temp: f32 = 100.0_f32
+    req_spectrum: u8 = 0
+    req_toxicity: f32 = 0.0_f32
+    yield_item_id: u32 = 0
+
+struct RecipeDef:
+    id: u32 = 0
+    input_item_id: u32 = 0
+    output_item_id: u32 = 0
+    craft_time: f32 = 0.0_f32
+    energy_cost: f32 = 0.0_f32
+
+struct AbilityModuleDef:
+    id: u32 = 0
+    name: *u8
+    cooldown: f32 = 4.0_f32
+    mana_cost: f32 = 10.0_f32
+    power: f32 = 30.0_f32
+    kind: u32 = 0
+
+struct EngineAPI:
+    version: u32 = 1
+    world: *World
+    log_info: fn(msg: *u8)
+    register_plant: fn(plant_def: *PlantDef) -> u32
+    register_recipe: fn(recipe_def: *RecipeDef) -> u32
+    register_ability_module: fn(mod_def: *AbilityModuleDef) -> u32
+    spawn_entity: fn(world: *World, x: f32, y: f32, color: u32) -> EntityId
+    emit_event: fn(event_type: u32, entity_a: u32, entity_b: u32, value: f32)
+
+struct ModCallbacks:
+    on_init: fn(api: *EngineAPI)
+    on_tick: fn(api: *EngineAPI, dt: f32)
+    on_event: fn(api: *EngineAPI, event_type: u32, entity_a: u32, entity_b: u32, value: f32)
+    on_unload: fn(api: *EngineAPI)

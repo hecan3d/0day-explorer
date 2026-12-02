@@ -1,0 +1,662 @@
+import gfx
+import input
+import math
+import mem
+import strings
+import "../core/ecs.f1x"
+import "../core/engine.f1x"
+import "../core/api.f1x"
+import "../core/mod_loader.f1x"
+import "../ui/wow_widgets.f1x"
+import "grid_network.f1x"
+import "botany.f1x"
+import "crafting.f1x"
+
+const TOOL_PIPE: i32 = 1
+const TOOL_VALVE: i32 = 2
+const TOOL_PLANTER: i32 = 3
+const TOOL_PRESS: i32 = 4
+const TOOL_CONVEYOR: i32 = 5
+const TOOL_CRYO: i32 = 6
+const TOOL_HEATER: i32 = 7
+const TOOL_ARMORY: i32 = 8
+const TOOL_DEMOLISH: i32 = 9
+const TOOL_SOURCE: i32 = 10
+
+const KEY_0: i32 = 48
+const KEY_1: i32 = 49
+const KEY_2: i32 = 50
+const KEY_3: i32 = 51
+const KEY_4: i32 = 52
+const KEY_5: i32 = 53
+const KEY_6: i32 = 54
+const KEY_7: i32 = 55
+const KEY_8: i32 = 56
+const KEY_9: i32 = 57
+const KEY_C: i32 = 67
+const KEY_H: i32 = 72
+const KEY_R: i32 = 82
+const KEY_LEFT_ALT: i32 = 342
+const KEY_RIGHT_ALT: i32 = 346
+
+const LOG_CAP: i32 = 10
+const HIST_CAP: i32 = 80
+const LOG_MOUNTED: u32 = 100
+
+struct FarmUIState:
+    selected_tool: i32 = 1
+    selected_seed: u32 = 1
+    conveyor_dir: u8 = 2
+    overlay_mode: u8 = 0
+    held_item_id: u32 = 0
+    held_count: u32 = 0
+    condensate_count: u32 = 0
+    hover_x: i32 = -1
+    hover_y: i32 = -1
+    inspected_x: i32 = 4
+    inspected_y: i32 = 7
+    total_time: f32 = 0.0_f32
+    pressure_history: arr[f32, 80]
+    history_head: i32 = 0
+    log_types: arr[u32, 10]
+    log_vals: arr[f32, 10]
+    log_count: i32 = 0
+
+fn farm_ui_push_log(fui: ptr[FarmUIState], ev_type: u32, val: f32):
+    if fui.log_count < LOG_CAP:
+        fui.log_types[fui.log_count] = ev_type
+        fui.log_vals[fui.log_count] = val
+        fui.log_count = fui.log_count + 1
+    else:
+        for i in 0..(LOG_CAP - 1):
+            fui.log_types[i] = fui.log_types[i + 1]
+            fui.log_vals[i] = fui.log_vals[i + 1]
+        fui.log_types[LOG_CAP - 1] = ev_type
+        fui.log_vals[LOG_CAP - 1] = val
+
+fn farm_ui_init(fui: ptr[FarmUIState]):
+    fui.selected_tool = TOOL_PIPE
+    fui.selected_seed = 1 as u32
+    fui.conveyor_dir = DIR_E
+    fui.overlay_mode = 0 as u8
+    fui.held_item_id = 0 as u32
+    fui.held_count = 0 as u32
+    fui.condensate_count = 0 as u32
+    fui.hover_x = -1
+    fui.hover_y = -1
+    fui.inspected_x = 4
+    fui.inspected_y = 7
+    fui.total_time = 0.0_f32
+    fui.history_head = 0
+    fui.log_count = 0
+    for i in 0..HIST_CAP:
+        fui.pressure_history[i] = 0.0_f32
+    for i in 0..LOG_CAP:
+        fui.log_types[i] = 0 as u32
+        fui.log_vals[i] = 0.0_f32
+    farm_ui_push_log(fui, LOG_MOUNTED, 1.0_f32)
+
+fn farm_ui_record_tick(fui: ptr[FarmUIState], grid: ptr[FarmGrid], dt: f32):
+    fui.total_time = fui.total_time + dt
+    let mut p: f32 = 0.0_f32
+    if grid_in_bounds(fui.inspected_x, fui.inspected_y):
+        p = grid.cells[grid_idx(fui.inspected_x, fui.inspected_y)].mana_pressure
+    fui.pressure_history[fui.history_head] = p
+    fui.history_head = (fui.history_head + 1) % HIST_CAP
+
+fn pressure_color(p: f32) -> vec4:
+    if p > OVERLOAD_THRESHOLD:
+        return gfx.rgba(239, 68, 68, 255)
+    if p > 100.0_f32:
+        return gfx.rgba(213, 0, 249, 255)
+    if p >= 35.0_f32:
+        return gfx.rgba(0, 229, 255, 255)
+    if p >= 5.0_f32:
+        return gfx.rgba(59, 130, 246, 255)
+    return gfx.rgba(71, 85, 105, 255)
+
+fn temp_heatmap_color(t: f32) -> vec4:
+    if t >= 55.0_f32:
+        return gfx.rgba(239, 68, 68, 255)
+    if t >= 35.0_f32:
+        return gfx.rgba(249, 115, 22, 255)
+    if t >= 15.0_f32:
+        return gfx.rgba(52, 211, 153, 255)
+    if t >= 2.0_f32:
+        return gfx.rgba(56, 189, 248, 255)
+    return gfx.rgba(96, 165, 250, 255)
+
+fn mana_stream_color(p: f32, total_time: f32) -> vec4:
+    if p > 100.0_f32:
+        let flicker: f32 = math.sin(total_time * 18.0_f32)
+        if flicker > 0.0_f32:
+            return gfx.rgba(213, 0, 249, 255)
+        return gfx.rgba(255, 90, 220, 255)
+    return gfx.rgba(0, 229, 255, 255)
+
+fn valve_color(open: u8) -> vec4:
+    if open == (0 as u8):
+        return gfx.rgba(185, 28, 28, 255)
+    return gfx.rgba(234, 179, 8, 255)
+
+fn plant_stem_color(low_mana: u8, mut_prog: f32, plant_id: u32, is_mature: u8) -> vec4:
+    if low_mana != (0 as u8):
+        return gfx.rgba(251, 146, 60, 255)
+    if mut_prog > 0.05_f32 or plant_id == (2 as u32):
+        return gfx.rgba(213, 0, 249, 255)
+    if plant_id == (3 as u32):
+        return gfx.rgba(251, 146, 60, 255)
+    if plant_id == (4 as u32):
+        return gfx.rgba(56, 189, 248, 255)
+    if plant_id == (5 as u32):
+        return gfx.rgba(244, 63, 94, 255)
+    if plant_id == (6 as u32):
+        return gfx.rgba(168, 85, 247, 255)
+    if is_mature != (0 as u8):
+        return gfx.rgba(163, 230, 53, 255)
+    return gfx.rgba(52, 211, 153, 255)
+
+fn item_color(item_id: u32) -> vec4:
+    if item_id == ITEM_CONDENSATE:
+        return gfx.rgba(213, 0, 249, 255)
+    if item_id == ITEM_PULSE_CELLS:
+        return gfx.rgba(0, 229, 255, 255)
+    if item_id == ITEM_COOLANT_CHARGE:
+        return gfx.rgba(56, 189, 248, 255)
+    if item_id == ITEM_MED_STIM:
+        return gfx.rgba(244, 63, 94, 255)
+    if item_id == ITEM_VOID_CORE:
+        return gfx.rgba(168, 85, 247, 255)
+    return gfx.rgba(163, 230, 53, 255)
+
+fn farm_ui_handle_input(fui: ptr[FarmUIState], world: ptr[World], grid: ptr[FarmGrid], reg: ptr[ModRegistry], eng: ptr[EngineState]):
+    if input.key_pressed(KEY_1):
+        fui.selected_tool = TOOL_PIPE
+    elif input.key_pressed(KEY_2):
+        fui.selected_tool = TOOL_VALVE
+    elif input.key_pressed(KEY_3):
+        fui.selected_tool = TOOL_PLANTER
+    elif input.key_pressed(KEY_4):
+        fui.selected_tool = TOOL_PRESS
+    elif input.key_pressed(KEY_5):
+        fui.selected_tool = TOOL_CONVEYOR
+    elif input.key_pressed(KEY_6):
+        fui.selected_tool = TOOL_CRYO
+    elif input.key_pressed(KEY_7):
+        fui.selected_tool = TOOL_HEATER
+    elif input.key_pressed(KEY_8):
+        fui.selected_tool = TOOL_ARMORY
+    elif input.key_pressed(KEY_9):
+        fui.selected_tool = TOOL_DEMOLISH
+    elif input.key_pressed(KEY_0):
+        fui.selected_tool = TOOL_SOURCE
+
+    if input.key_pressed(KEY_H):
+        if fui.overlay_mode == (0 as u8):
+            fui.overlay_mode = 1 as u8
+        else:
+            fui.overlay_mode = 0 as u8
+
+    if input.key_pressed(KEY_C):
+        if fui.selected_seed == (1 as u32):
+            fui.selected_seed = 3 as u32
+        elif fui.selected_seed == (3 as u32):
+            fui.selected_seed = 4 as u32
+        elif fui.selected_seed == (4 as u32):
+            fui.selected_seed = 5 as u32
+        elif fui.selected_seed == (5 as u32):
+            fui.selected_seed = 6 as u32
+        else:
+            fui.selected_seed = 1 as u32
+
+    if input.key_pressed(KEY_R):
+        fui.conveyor_dir = ((fui.conveyor_dir % (4 as u8)) + (1 as u8))
+        if grid_in_bounds(fui.hover_x, fui.hover_y):
+            let hc: i32 = grid_idx(fui.hover_x, fui.hover_y)
+            if grid.cells[hc].tile_type == TILE_CONVEYOR:
+                grid.cells[hc].conveyor_dir = fui.conveyor_dir
+
+    let mpos: vec2 = input.mouse_pos()
+    let gx: i32 = ((mpos.x - grid.origin_x) / TILE_SIZE) as i32
+    let gy: i32 = ((mpos.y - grid.origin_y) / TILE_SIZE) as i32
+    if mpos.x >= grid.origin_x and mpos.y >= grid.origin_y and grid_in_bounds(gx, gy):
+        fui.hover_x = gx
+        fui.hover_y = gy
+        fui.inspected_x = gx
+        fui.inspected_y = gy
+    else:
+        fui.hover_x = -1
+        fui.hover_y = -1
+        return
+
+    let cidx: i32 = grid_idx(gx, gy)
+    let tt: u8 = grid.cells[cidx].tile_type
+
+    if input.mouse_pressed(0):
+        if fui.selected_tool == TOOL_DEMOLISH:
+            if entity_is_alive(world, grid.cells[cidx].entity_ref):
+                entity_destroy(world, grid.cells[cidx].entity_ref)
+            grid.cells[cidx].tile_type = TILE_EMPTY
+            grid.cells[cidx].mana_pressure = 0.0_f32
+            grid.cells[cidx].next_pressure = 0.0_f32
+            grid.cells[cidx].conveyor_item = ITEM_NONE
+            grid.cells[cidx].lamp_mode = SPECTRUM_OFF
+            grid.cells[cidx].uv_light = 0.0_f32
+            grid.cells[cidx].entity_ref.index = INVALID_ENTITY_INDEX
+            grid.cells[cidx].entity_ref.generation = 0 as u32
+            return
+
+        if tt == TILE_EMPTY:
+            if fui.selected_tool == TOOL_PIPE:
+                grid.cells[cidx].tile_type = TILE_PIPE
+            elif fui.selected_tool == TOOL_VALVE:
+                grid.cells[cidx].tile_type = TILE_VALVE
+                grid.cells[cidx].valve_open = 1 as u8
+            elif fui.selected_tool == TOOL_PLANTER:
+                grid.cells[cidx].tile_type = TILE_PLANTER
+                grid.cells[cidx].lamp_mode = SPECTRUM_UV
+                grid.cells[cidx].uv_light = 1.0_f32
+            elif fui.selected_tool == TOOL_PRESS:
+                let _peid: EntityId = crafting_place_press(world, grid, gx, gy)
+            elif fui.selected_tool == TOOL_CONVEYOR:
+                grid.cells[cidx].tile_type = TILE_CONVEYOR
+                grid.cells[cidx].conveyor_dir = fui.conveyor_dir
+                grid.cells[cidx].conveyor_item = ITEM_NONE
+            elif fui.selected_tool == TOOL_CRYO:
+                grid.cells[cidx].tile_type = TILE_CRYO_UNIT
+            elif fui.selected_tool == TOOL_HEATER:
+                grid.cells[cidx].tile_type = TILE_HEATER
+            elif fui.selected_tool == TOOL_ARMORY:
+                grid.cells[cidx].tile_type = TILE_ARMORY
+            elif fui.selected_tool == TOOL_SOURCE:
+                grid.cells[cidx].tile_type = TILE_MANIFOLD_SOURCE
+            return
+
+        if tt == TILE_PLANTER:
+            let eid = EntityId(index: grid.cells[cidx].entity_ref.index, generation: grid.cells[cidx].entity_ref.generation)
+            if not entity_is_alive(world, eid):
+                let _seid: EntityId = botany_plant_seed(world, grid, gx, gy, fui.selected_seed)
+            else:
+                let ei: i32 = eid.index as i32
+                if world.ps_is_mature[ei] != (0 as u8):
+                    fui.held_item_id = world.ps_plant_id[ei]
+                    fui.held_count = fui.held_count + (1 as u32)
+                    event_bus_push(&eng.bus, EVENT_PLANT_HARVESTED, ei as u32, fui.held_item_id, fui.held_count as f32)
+                    farm_ui_push_log(fui, EVENT_PLANT_HARVESTED, fui.held_item_id as f32)
+                    world.ps_growth[ei] = 0.0_f32
+                    world.ps_is_mature[ei] = 0 as u8
+                    world.ps_mutation[ei] = 0.0_f32
+            return
+
+        if tt == TILE_PRESS:
+            let eid = EntityId(index: grid.cells[cidx].entity_ref.index, generation: grid.cells[cidx].entity_ref.generation)
+            if entity_is_alive(world, eid):
+                let ei: i32 = eid.index as i32
+                if fui.held_count > (0 as u32):
+                    if crafting_insert_item(world, grid, gx, gy, fui.held_item_id, 1 as u32):
+                        fui.held_count = fui.held_count - (1 as u32)
+                        if fui.held_count == (0 as u32):
+                            fui.held_item_id = 0 as u32
+                elif world.pr_output_count[ei] > (0 as u32):
+                    fui.condensate_count = fui.condensate_count + world.pr_output_count[ei]
+                    world.pr_output_count[ei] = 0 as u32
+            return
+
+    if input.mouse_pressed(1):
+        if tt == TILE_PLANTER:
+            grid.cells[cidx].lamp_mode = ((grid.cells[cidx].lamp_mode + (1 as u8)) % (4 as u8))
+            if grid.cells[cidx].lamp_mode != SPECTRUM_OFF:
+                grid.cells[cidx].uv_light = 1.0_f32
+            else:
+                grid.cells[cidx].uv_light = 0.0_f32
+        elif tt == TILE_VALVE:
+            if grid.cells[cidx].valve_open != (0 as u8):
+                grid.cells[cidx].valve_open = 0 as u8
+            else:
+                grid.cells[cidx].valve_open = 1 as u8
+        elif tt == TILE_CONVEYOR:
+            grid.cells[cidx].conveyor_dir = ((grid.cells[cidx].conveyor_dir % (4 as u8)) + (1 as u8))
+
+fn draw_operator_portrait(win: ptr[void], x: f32, y: f32, size: f32, total_time: f32):
+    win.draw_rect(x, y, size, size, gfx.rgba(16, 24, 38, 255), 4.0_f32)
+    draw_outline_rect(win, x, y, size, size, 2.0_f32, gfx.rgba(212, 175, 55, 255))
+
+    let fur = gfx.rgba(217, 119, 6, 255)
+    let fur_dark = gfx.rgba(146, 64, 14, 255)
+    let collar = gfx.rgba(51, 65, 85, 255)
+
+    win.draw_rect(x + 12.0_f32, y + 48.0_f32, 44.0_f32, 16.0_f32, collar, 2.0_f32)
+    win.draw_rect(x + 14.0_f32, y + 8.0_f32, 12.0_f32, 14.0_f32, fur_dark, 1.0_f32)
+    win.draw_rect(x + 42.0_f32, y + 8.0_f32, 12.0_f32, 14.0_f32, fur_dark, 1.0_f32)
+    win.draw_rect(x + 16.0_f32, y + 18.0_f32, 36.0_f32, 30.0_f32, fur, 3.0_f32)
+    win.draw_rect(x + 24.0_f32, y + 36.0_f32, 20.0_f32, 12.0_f32, gfx.rgba(245, 208, 169, 255), 2.0_f32)
+    win.draw_rect(x + 31.0_f32, y + 38.0_f32, 6.0_f32, 4.0_f32, gfx.rgba(15, 23, 42, 255), 1.0_f32)
+    win.draw_rect(x + 18.0_f32, y + 24.0_f32, 32.0_f32, 10.0_f32, gfx.rgba(10, 15, 25, 255), 2.0_f32)
+    let pulse: f32 = 190.0_f32 + math.sin(total_time * 3.0_f32) * 55.0_f32
+    win.draw_rect(x + 20.0_f32, y + 26.0_f32, 28.0_f32, 6.0_f32, gfx.rgba(0, 229, 255, pulse as i32), 1.0_f32)
+
+fn draw_hazard_border(win: ptr[void], gx: f32, gy: f32, gw: f32, gh: f32):
+    let yellow = gfx.rgba(234, 179, 8, 255)
+    let black = gfx.rgba(17, 19, 24, 255)
+    win.draw_rect(gx - 6.0_f32, gy - 6.0_f32, gw + 12.0_f32, gh + 12.0_f32, black, 2.0_f32)
+    let count_h: i32 = ((gw + 12.0_f32) / 16.0_f32) as i32
+    for i in 0..count_h:
+        if (i % 2) == 0:
+            let sx: f32 = gx - 6.0_f32 + (i as f32) * 16.0_f32
+            win.draw_rect(sx, gy - 5.0_f32, 10.0_f32, 4.0_f32, yellow, 0.0_f32)
+            win.draw_rect(sx, gy + gh + 1.0_f32, 10.0_f32, 4.0_f32, yellow, 0.0_f32)
+    let count_v: i32 = ((gh + 12.0_f32) / 16.0_f32) as i32
+    for i in 0..count_v:
+        if (i % 2) == 0:
+            let sy: f32 = gy - 6.0_f32 + (i as f32) * 16.0_f32
+            win.draw_rect(gx - 5.0_f32, sy, 4.0_f32, 10.0_f32, yellow, 0.0_f32)
+            win.draw_rect(gx + gw + 1.0_f32, sy, 4.0_f32, 10.0_f32, yellow, 0.0_f32)
+
+fn draw_layered_pipe(win: ptr[void], grid: ptr[FarmGrid], x: i32, y: i32, px: f32, py: f32, p: f32, total_time: f32):
+    let dark_out = gfx.rgba(10, 12, 16, 255)
+    let casing = gfx.rgba(43, 50, 61, 255)
+    let channel = gfx.rgba(11, 25, 44, 255)
+    let stream_col = mana_stream_color(p, total_time)
+
+    let has_l: bool = grid_in_bounds(x - 1, y) and grid_is_conductive(grid.cells[grid_idx(x - 1, y)].tile_type, 1 as u8)
+    let has_r: bool = grid_in_bounds(x + 1, y) and grid_is_conductive(grid.cells[grid_idx(x + 1, y)].tile_type, 1 as u8)
+    let has_u: bool = grid_in_bounds(x, y - 1) and grid_is_conductive(grid.cells[grid_idx(x, y - 1)].tile_type, 1 as u8)
+    let has_d: bool = grid_in_bounds(x, y + 1) and grid_is_conductive(grid.cells[grid_idx(x, y + 1)].tile_type, 1 as u8)
+
+    win.draw_rect(px + 8.0_f32, py + 8.0_f32, 16.0_f32, 16.0_f32, dark_out, 3.0_f32)
+    win.draw_rect(px + 9.0_f32, py + 9.0_f32, 14.0_f32, 14.0_f32, casing, 2.0_f32)
+    if has_l:
+        win.draw_rect(px, py + 9.0_f32, 16.0_f32, 14.0_f32, casing, 0.0_f32)
+    if has_r:
+        win.draw_rect(px + 16.0_f32, py + 9.0_f32, 16.0_f32, 14.0_f32, casing, 0.0_f32)
+    if has_u:
+        win.draw_rect(px + 9.0_f32, py, 14.0_f32, 16.0_f32, casing, 0.0_f32)
+    if has_d:
+        win.draw_rect(px + 9.0_f32, py + 16.0_f32, 14.0_f32, 16.0_f32, casing, 0.0_f32)
+
+    win.draw_rect(px + 12.0_f32, py + 12.0_f32, 8.0_f32, 8.0_f32, channel, 1.0_f32)
+    if has_l:
+        win.draw_rect(px, py + 12.0_f32, 16.0_f32, 8.0_f32, channel, 0.0_f32)
+    if has_r:
+        win.draw_rect(px + 16.0_f32, py + 12.0_f32, 16.0_f32, 8.0_f32, channel, 0.0_f32)
+    if has_u:
+        win.draw_rect(px + 12.0_f32, py, 8.0_f32, 16.0_f32, channel, 0.0_f32)
+    if has_d:
+        win.draw_rect(px + 12.0_f32, py + 16.0_f32, 8.0_f32, 16.0_f32, channel, 0.0_f32)
+
+    if p > 1.0_f32:
+        let mut sw: f32 = 2.0_f32 + (p / MAX_PRESSURE) * 4.0_f32
+        if sw > 6.0_f32:
+            sw = 6.0_f32
+        let off: f32 = 16.0_f32 - sw * 0.5_f32
+        win.draw_rect(px + off, py + off, sw, sw, stream_col, 1.0_f32)
+        if has_l:
+            win.draw_rect(px, py + off, 16.0_f32, sw, stream_col, 0.0_f32)
+        if has_r:
+            win.draw_rect(px + 16.0_f32, py + off, 16.0_f32, sw, stream_col, 0.0_f32)
+        if has_u:
+            win.draw_rect(px + off, py, sw, 16.0_f32, stream_col, 0.0_f32)
+        if has_d:
+            win.draw_rect(px + off, py + 16.0_f32, sw, 16.0_f32, stream_col, 0.0_f32)
+
+        let phase_t: f32 = (total_time * 2.4_f32) + ((x + y) as f32) * 0.25_f32
+        let frac: f32 = phase_t - math.floor(phase_t)
+        if has_l or has_r:
+            win.draw_rect(px + 3.0_f32 + frac * 24.0_f32, py + 14.5_f32, 3.0_f32, 3.0_f32, gfx.Color.White, 0.0_f32)
+        if has_u or has_d:
+            win.draw_rect(px + 14.5_f32, py + 3.0_f32 + frac * 24.0_f32, 3.0_f32, 3.0_f32, gfx.Color.White, 0.0_f32)
+
+fn minimap_color(mtt: u8) -> vec4:
+    if mtt == TILE_PLANTER:
+        return gfx.rgba(52, 211, 153, 220)
+    if mtt == TILE_PRESS:
+        return gfx.rgba(245, 158, 11, 220)
+    if mtt == TILE_CONVEYOR:
+        return gfx.rgba(148, 163, 184, 220)
+    if mtt == TILE_ARMORY:
+        return gfx.rgba(250, 204, 21, 220)
+    if mtt == TILE_MANIFOLD_SOURCE:
+        return gfx.Color.White
+    return gfx.rgba(0, 229, 255, 200)
+
+fn lamp_cone_color(mode: u8) -> vec4:
+    if mode == SPECTRUM_UV:
+        return gfx.rgba(120, 80, 255, 42)
+    if mode == SPECTRUM_IR:
+        return gfx.rgba(255, 90, 30, 46)
+    return gfx.rgba(180, 0, 255, 50)
+
+fn lamp_bar_color(mode: u8) -> vec4:
+    if mode == SPECTRUM_UV:
+        return gfx.rgba(167, 139, 250, 230)
+    if mode == SPECTRUM_IR:
+        return gfx.rgba(251, 146, 60, 230)
+    return gfx.rgba(213, 0, 249, 230)
+
+fn farm_ui_render(fui: ptr[FarmUIState], world: ptr[World], grid: ptr[FarmGrid], reg: ptr[ModRegistry], win: ptr[void], ui_ar: ptr[mem.Arena]):
+    let bg_col = gfx.rgba(10, 12, 18, 255)
+    let floor_a = gfx.rgba(20, 24, 32, 255)
+    let floor_b = gfx.rgba(24, 29, 38, 255)
+    let cross_col = gfx.rgba(46, 56, 72, 140)
+    let dark_out = gfx.rgba(10, 12, 16, 255)
+
+    win.clear(bg_col)
+
+    let gw: f32 = (GRID_W as f32) * TILE_SIZE
+    let gh: f32 = (GRID_H as f32) * TILE_SIZE
+    draw_hazard_border(win, grid.origin_x, grid.origin_y, gw, gh)
+
+    let show_overlay: bool = input.key_down(KEY_LEFT_ALT) or input.key_down(KEY_RIGHT_ALT)
+
+    for y in 0..GRID_H:
+        for x in 0..GRID_W:
+            let idx: i32 = grid_idx(x, y)
+            let px: f32 = grid.origin_x + (x as f32) * TILE_SIZE
+            let py: f32 = grid.origin_y + (y as f32) * TILE_SIZE
+            let tt: u8 = grid.cells[idx].tile_type
+
+            if ((x + y) % 2) == 0:
+                win.draw_rect(px, py, TILE_SIZE, TILE_SIZE, floor_a, 0.0_f32)
+            else:
+                win.draw_rect(px, py, TILE_SIZE, TILE_SIZE, floor_b, 0.0_f32)
+            win.draw_rect(px - 2.0_f32, py, 5.0_f32, 1.0_f32, cross_col, 0.0_f32)
+            win.draw_rect(px, py - 2.0_f32, 1.0_f32, 5.0_f32, cross_col, 0.0_f32)
+
+            if tt != TILE_EMPTY:
+                let p: f32 = grid.cells[idx].mana_pressure
+                if tt != TILE_CONVEYOR and tt != TILE_ARMORY:
+                    draw_layered_pipe(win, grid, x, y, px, py, p, fui.total_time)
+
+                if tt == TILE_MANIFOLD_SOURCE:
+                    let halo_r: f32 = 12.0_f32 + math.sin(fui.total_time * 4.0_f32) * 2.5_f32
+                    win.draw_circle(px + 16.0_f32, py + 16.0_f32, halo_r, gfx.rgba(0, 229, 255, 55))
+                    win.draw_circle(px + 16.0_f32, py + 16.0_f32, 11.0_f32, gfx.rgba(180, 110, 50, 255))
+                    win.draw_circle(px + 16.0_f32, py + 16.0_f32, 7.0_f32, gfx.rgba(14, 165, 233, 255))
+                elif tt == TILE_VALVE:
+                    let vcol = valve_color(grid.cells[idx].valve_open)
+                    win.draw_rect(px + 6.0_f32, py + 6.0_f32, 20.0_f32, 20.0_f32, dark_out, 3.0_f32)
+                    win.draw_rect(px + 7.0_f32, py + 7.0_f32, 18.0_f32, 18.0_f32, vcol, 2.0_f32)
+                    win.text("V", px + 12.0_f32, py + 9.0_f32, 12.0_f32, gfx.Color.Black)
+                elif tt == TILE_CONVEYOR:
+                    win.draw_rect(px + 2.0_f32, py + 2.0_f32, 28.0_f32, 28.0_f32, gfx.rgba(38, 46, 58, 255), 2.0_f32)
+                    let mut d_lbl: str = ">"
+                    if grid.cells[idx].conveyor_dir == DIR_N:
+                        d_lbl = "^"
+                    elif grid.cells[idx].conveyor_dir == DIR_S:
+                        d_lbl = "v"
+                    elif grid.cells[idx].conveyor_dir == DIR_W:
+                        d_lbl = "<"
+                    win.text(d_lbl, px + 12.0_f32, py + 9.0_f32, 14.0_f32, gfx.rgba(250, 204, 21, 200))
+                    if grid.cells[idx].conveyor_item != ITEM_NONE:
+                        let ic = item_color(grid.cells[idx].conveyor_item)
+                        win.draw_rect(px + 10.0_f32, py + 10.0_f32, 12.0_f32, 12.0_f32, ic, 2.0_f32)
+                        draw_outline_rect(win, px + 10.0_f32, py + 10.0_f32, 12.0_f32, 12.0_f32, 1.0_f32, dark_out)
+                elif tt == TILE_CRYO_UNIT:
+                    win.draw_rect(px + 3.0_f32, py + 3.0_f32, 26.0_f32, 26.0_f32, gfx.rgba(14, 116, 144, 255), 4.0_f32)
+                    win.text("C", px + 11.0_f32, py + 8.0_f32, 14.0_f32, gfx.Color.Cyan)
+                elif tt == TILE_HEATER:
+                    win.draw_rect(px + 3.0_f32, py + 3.0_f32, 26.0_f32, 26.0_f32, gfx.rgba(154, 52, 18, 255), 4.0_f32)
+                    win.text("H", px + 11.0_f32, py + 8.0_f32, 14.0_f32, gfx.Color.Yellow)
+                elif tt == TILE_ARMORY:
+                    win.draw_rect(px + 2.0_f32, py + 2.0_f32, 28.0_f32, 28.0_f32, gfx.rgba(120, 95, 40, 255), 3.0_f32)
+                    draw_outline_rect(win, px + 2.0_f32, py + 2.0_f32, 28.0_f32, 28.0_f32, 2.0_f32, gfx.rgba(255, 215, 0, 255))
+                    win.text("A", px + 11.0_f32, py + 8.0_f32, 14.0_f32, gfx.Color.White)
+                elif tt == TILE_PLANTER:
+                    win.draw_rect(px + 2.0_f32, py + 2.0_f32, 28.0_f32, 28.0_f32, dark_out, 3.0_f32)
+                    win.draw_rect(px + 3.0_f32, py + 3.0_f32, 26.0_f32, 26.0_f32, gfx.rgba(24, 58, 44, 255), 2.0_f32)
+                    if grid.cells[idx].lamp_mode != SPECTRUM_OFF:
+                        win.draw_rect(px + 4.0_f32, py + 6.0_f32, 24.0_f32, 22.0_f32, lamp_cone_color(grid.cells[idx].lamp_mode), 2.0_f32)
+                        win.draw_rect(px + 5.0_f32, py + 3.0_f32, 22.0_f32, 4.0_f32, lamp_bar_color(grid.cells[idx].lamp_mode), 1.0_f32)
+
+                    let eid = EntityId(index: grid.cells[idx].entity_ref.index, generation: grid.cells[idx].entity_ref.generation)
+                    if entity_is_alive(world, eid):
+                        let ei: i32 = eid.index as i32
+                        let pcol = plant_stem_color(world.ps_low_mana[ei], world.ps_mutation[ei], world.ps_plant_id[ei], world.ps_is_mature[ei])
+                        let g_val: f32 = world.ps_growth[ei]
+                        for s in 0..4:
+                            let sx: f32 = px + 7.0_f32 + (s as f32) * 5.0_f32
+                            let sh: f32 = 4.0_f32 + g_val * (11.0_f32 + ((s % 2) as f32) * 4.0_f32)
+                            win.draw_rect(sx, py + 24.0_f32 - sh, 3.0_f32, sh, pcol, 1.0_f32)
+                        win.draw_rect(px + 5.0_f32, py + 26.0_f32, 22.0_f32 * g_val, 2.0_f32, pcol, 0.0_f32)
+                elif tt == TILE_PRESS:
+                    win.draw_rect(px + 2.0_f32, py + 2.0_f32, 28.0_f32, 28.0_f32, dark_out, 3.0_f32)
+                    win.draw_rect(px + 3.0_f32, py + 3.0_f32, 26.0_f32, 26.0_f32, gfx.rgba(82, 58, 36, 255), 2.0_f32)
+                    let eid = EntityId(index: grid.cells[idx].entity_ref.index, generation: grid.cells[idx].entity_ref.generation)
+                    let mut piston_off: f32 = 0.0_f32
+                    if entity_is_alive(world, eid):
+                        let ei: i32 = eid.index as i32
+                        if world.pr_input_count[ei] > (0 as u32):
+                            piston_off = (math.sin(fui.total_time * 10.0_f32) + 1.0_f32) * 3.0_f32
+                        win.draw_rect(px + 8.0_f32, py + 6.0_f32 + piston_off, 16.0_f32, 8.0_f32, gfx.rgba(160, 170, 185, 255), 1.0_f32)
+                        win.draw_rect(px + 6.0_f32, py + 20.0_f32, 20.0_f32, 5.0_f32, gfx.rgba(40, 44, 52, 255), 1.0_f32)
+                        if world.pr_craft_progress[ei] > 0.01_f32:
+                            win.draw_rect(px + 5.0_f32, py + 26.0_f32, 22.0_f32 * world.pr_craft_progress[ei], 3.0_f32, gfx.rgba(0, 229, 255, 255), 0.0_f32)
+
+            if show_overlay:
+                if fui.overlay_mode == (0 as u8) and tt != TILE_EMPTY:
+                    let mut ratio: f32 = p / MAX_PRESSURE
+                    if ratio > 1.0_f32:
+                        ratio = 1.0_f32
+                    win.draw_rect(px + 3.0_f32, py + 2.0_f32, (TILE_SIZE - 6.0_f32) * ratio, 4.0_f32, pressure_color(p), 1.0_f32)
+                    win.text(strings.from_f32(p, 0, ui_ar), px + 4.0_f32, py + 10.0_f32, 10.0_f32, gfx.Color.White)
+                elif fui.overlay_mode == (1 as u8):
+                    let t_val: f32 = grid.cells[idx].temperature
+                    win.draw_rect(px + 2.0_f32, py + 2.0_f32, TILE_SIZE - 4.0_f32, TILE_SIZE - 4.0_f32, temp_heatmap_color(t_val), 1.0_f32)
+                    win.text(strings.from_f32(t_val, 0, ui_ar), px + 4.0_f32, py + 10.0_f32, 10.0_f32, gfx.Color.Black)
+
+    if fui.hover_x >= 0 and fui.hover_y >= 0:
+        let hx: f32 = grid.origin_x + (fui.hover_x as f32) * TILE_SIZE
+        let hy: f32 = grid.origin_y + (fui.hover_y as f32) * TILE_SIZE
+        draw_outline_rect(win, hx, hy, TILE_SIZE, TILE_SIZE, 2.0_f32, gfx.rgba(255, 215, 0, 220))
+
+    # Top-Left Unit Frame
+    draw_wow_panel(win, 12.0_f32, 8.0_f32, 310.0_f32, 88.0_f32)
+    draw_operator_portrait(win, 22.0_f32, 18.0_f32, 68.0_f32, fui.total_time)
+    win.text("OPERATOR // LVL 01", 100.0_f32, 18.0_f32, 13.0_f32, gfx.rgba(255, 215, 0, 255))
+    draw_wow_bar(win, 100.0_f32, 38.0_f32, 210.0_f32, 20.0_f32, 0.94_f32, gfx.rgba(46, 160, 67, 255), "SUIT INTEGRITY 94%")
+    draw_wow_bar(win, 100.0_f32, 62.0_f32, 210.0_f32, 20.0_f32, 0.82_f32, gfx.rgba(30, 120, 220, 255), "AETHER CORE 82%")
+
+    # Top-Right Minimap
+    draw_wow_panel(win, 1036.0_f32, 8.0_f32, 232.0_f32, 132.0_f32)
+    win.text("0day#explorer // SECTOR#07", 1048.0_f32, 16.0_f32, 11.0_f32, gfx.rgba(212, 175, 55, 255))
+    win.draw_rect(1054.0_f32, 34.0_f32, 196.0_f32, 98.0_f32, gfx.rgba(8, 12, 20, 255), 1.0_f32)
+    for my in 0..GRID_H:
+        for mx in 0..GRID_W:
+            let mtt: u8 = grid.cells[grid_idx(mx, my)].tile_type
+            if mtt != TILE_EMPTY:
+                let rx: f32 = 1056.0_f32 + (mx as f32) * 8.0_f32
+                let ry: f32 = 35.0_f32 + (my as f32) * 6.0_f32
+                win.draw_rect(rx, ry, 7.0_f32, 5.0_f32, minimap_color(mtt), 0.0_f32)
+
+    # Buff icons
+    draw_wow_slot(win, 988.0_f32, 12.0_f32, 38.0_f32, "C", "SEED", gfx.rgba(52, 211, 153, 220), true)
+    if reg.mod_count > 0:
+        draw_wow_slot(win, 942.0_f32, 12.0_f32, 38.0_f32, "M1", "MOD", gfx.rgba(56, 189, 248, 220), true)
+    if show_overlay:
+        draw_wow_slot(win, 896.0_f32, 12.0_f32, 38.0_f32, "H", "MAP", gfx.rgba(245, 158, 11, 220), true)
+
+    # Bottom-Center 10-slot Action Bar
+    win.text("1-0:Build R:Rotate C:Seed H:Heat/Mana Alt:Overlay RMB:Lamp/Valve TAB:Rift", 120.0_f32, 632.0_f32, 11.0_f32, gfx.rgba(200, 210, 225, 220))
+    draw_wow_panel(win, 154.0_f32, 656.0_f32, 492.0_f32, 56.0_f32)
+
+    draw_wow_slot(win, 166.0_f32, 664.0_f32, 40.0_f32, "1", "PIPE", gfx.rgba(0, 180, 216, 255), fui.selected_tool == TOOL_PIPE)
+    draw_wow_slot(win, 213.0_f32, 664.0_f32, 40.0_f32, "2", "VALV", gfx.rgba(234, 179, 8, 255), fui.selected_tool == TOOL_VALVE)
+    draw_wow_slot(win, 260.0_f32, 664.0_f32, 40.0_f32, "3", "PLNT", gfx.rgba(52, 211, 153, 255), fui.selected_tool == TOOL_PLANTER)
+    draw_wow_slot(win, 307.0_f32, 664.0_f32, 40.0_f32, "4", "PRSS", gfx.rgba(180, 110, 50, 255), fui.selected_tool == TOOL_PRESS)
+    draw_wow_slot(win, 354.0_f32, 664.0_f32, 40.0_f32, "5", "CONV", gfx.rgba(100, 116, 139, 255), fui.selected_tool == TOOL_CONVEYOR)
+    draw_wow_slot(win, 401.0_f32, 664.0_f32, 40.0_f32, "6", "CRYO", gfx.rgba(14, 116, 144, 255), fui.selected_tool == TOOL_CRYO)
+    draw_wow_slot(win, 448.0_f32, 664.0_f32, 40.0_f32, "7", "HEAT", gfx.rgba(194, 65, 12, 255), fui.selected_tool == TOOL_HEATER)
+    draw_wow_slot(win, 495.0_f32, 664.0_f32, 40.0_f32, "8", "ARMR", gfx.rgba(202, 138, 4, 255), fui.selected_tool == TOOL_ARMORY)
+    draw_wow_slot(win, 542.0_f32, 664.0_f32, 40.0_f32, "9", "DEL", gfx.rgba(220, 38, 38, 255), fui.selected_tool == TOOL_DEMOLISH)
+    draw_wow_slot(win, 589.0_f32, 664.0_f32, 40.0_f32, "0", "SRC", gfx.rgba(14, 165, 233, 255), fui.selected_tool == TOOL_SOURCE)
+
+    # Right Panel: Inspector + Climate/Conveyor + Oscilloscope
+    draw_wow_panel(win, 804.0_f32, 148.0_f32, 464.0_f32, 270.0_f32)
+    win.text("TILE INSPECTOR // CLIMATE & TELEMETRY", 818.0_f32, 158.0_f32, 13.0_f32, gfx.rgba(212, 175, 55, 255))
+
+    let ix: i32 = fui.inspected_x
+    let iy: i32 = fui.inspected_y
+    let icell_idx: i32 = grid_idx(ix, iy)
+    let ip: f32 = grid.cells[icell_idx].mana_pressure
+    let itmp: f32 = grid.cells[icell_idx].temperature
+    let itox: f32 = grid.cells[icell_idx].toxicity
+    let iconv: u32 = grid.cells[icell_idx].conveyor_item
+
+    let t_s1: str = strings.concat("TEMP: ", strings.from_f32(itmp, 1, ui_ar), ui_ar)
+    let t_s2: str = strings.concat(t_s1, "C | TOX: ", ui_ar)
+    let t_s3: str = strings.concat(t_s2, strings.from_f32(itox, 0, ui_ar), ui_ar)
+    let t_s4: str = strings.concat(t_s3, " | CONV:", ui_ar)
+    let t_hdr: str = strings.concat(t_s4, strings.from_i64(iconv as i64, ui_ar), ui_ar)
+    win.text(t_hdr, 818.0_f32, 180.0_f32, 12.0_f32, gfx.Color.White)
+
+    let kp_str: str = strings.concat("MANA: ", strings.from_f32(ip, 1, ui_ar), ui_ar)
+    draw_wow_bar(win, 818.0_f32, 200.0_f32, 436.0_f32, 20.0_f32, ip / MAX_PRESSURE, pressure_color(ip), strings.concat(kp_str, " kPa", ui_ar))
+
+    let a1: str = strings.concat("ARMORY: COND=", strings.from_i64(grid.armory.condensate as i64, ui_ar), ui_ar)
+    let a2: str = strings.concat(a1, " PULSE=", ui_ar)
+    let a3: str = strings.concat(a2, strings.from_i64(grid.armory.pulse_cells as i64, ui_ar), ui_ar)
+    let a4: str = strings.concat(a3, " COOL=", ui_ar)
+    let a5: str = strings.concat(a4, strings.from_i64(grid.armory.coolant_charges as i64, ui_ar), ui_ar)
+    let a6: str = strings.concat(a5, " MED=", ui_ar)
+    let arm_line: str = strings.concat(a6, strings.from_i64(grid.armory.med_stims as i64, ui_ar), ui_ar)
+    win.text(arm_line, 818.0_f32, 228.0_f32, 11.0_f32, gfx.rgba(250, 204, 21, 255))
+
+    win.draw_rect(818.0_f32, 252.0_f32, 436.0_f32, 152.0_f32, gfx.rgba(8, 12, 20, 255), 2.0_f32)
+    draw_outline_rect(win, 818.0_f32, 252.0_f32, 436.0_f32, 152.0_f32, 1.0_f32, gfx.rgba(60, 75, 95, 255))
+    win.text("PRESSURE OSCILLOSCOPE (80 TICKS)", 826.0_f32, 258.0_f32, 10.0_f32, gfx.rgba(100, 116, 139, 255))
+    let mut prev_ox: f32 = 824.0_f32
+    let mut prev_oy: f32 = 396.0_f32
+    for k in 0..HIST_CAP:
+        let hidx: i32 = (fui.history_head + k) % HIST_CAP
+        let hv: f32 = fui.pressure_history[hidx]
+        let ox: f32 = 824.0_f32 + (k as f32) * 5.3_f32
+        let mut norm: f32 = hv / MAX_PRESSURE
+        if norm > 1.0_f32:
+            norm = 1.0_f32
+        let oy: f32 = 396.0_f32 - norm * 120.0_f32
+        if k > 0:
+            win.draw_line(prev_ox, prev_oy, ox, oy, 2.0_f32, gfx.rgba(0, 229, 255, 255))
+        prev_ox = ox
+        prev_oy = oy
+
+    # Terminal Log
+    draw_wow_panel(win, 804.0_f32, 428.0_f32, 464.0_f32, 284.0_f32)
+    win.text("TERMINAL // EVENT BUS", 818.0_f32, 438.0_f32, 13.0_f32, gfx.rgba(212, 175, 55, 255))
+    win.draw_rect(818.0_f32, 460.0_f32, 436.0_f32, 238.0_f32, gfx.rgba(8, 11, 18, 255), 2.0_f32)
+    draw_outline_rect(win, 818.0_f32, 460.0_f32, 436.0_f32, 238.0_f32, 1.0_f32, gfx.rgba(60, 75, 95, 255))
+
+    for i in 0..fui.log_count:
+        let ly: f32 = 468.0_f32 + (i as f32) * 22.0_f32
+        let lt: u32 = fui.log_types[i]
+        if lt == LOG_MOUNTED:
+            win.text("> [0day#] mounted sector0_test.f1x (5 crops)", 828.0_f32, ly, 12.0_f32, gfx.rgba(56, 189, 248, 255))
+        elif lt == EVENT_PLANT_MUTATED:
+            win.text("> [BOTANY] Storm Moss -> Unstable Arc Lichen!", 828.0_f32, ly, 12.0_f32, gfx.rgba(213, 0, 249, 255))
+        elif lt == EVENT_ITEM_CRAFTED:
+            win.text("> [PRESS] Crafted item in Alchemical Press!", 828.0_f32, ly, 12.0_f32, gfx.rgba(250, 204, 21, 255))
+        elif lt == EVENT_ITEM_STORED_ARMORY:
+            win.text("> [ARMORY] Delivered supplies to base buffer", 828.0_f32, ly, 12.0_f32, gfx.rgba(52, 211, 153, 255))
+        elif lt == EVENT_PIPE_OVERLOAD:
+            win.text("> [ALERT] Pipe pressure overload (>130 kPa)!", 828.0_f32, ly, 12.0_f32, gfx.rgba(239, 68, 68, 255))
+        elif lt == EVENT_PLANT_HARVESTED:
+            win.text("> [HARVEST] Harvested crop specimen", 828.0_f32, ly, 12.0_f32, gfx.rgba(74, 222, 128, 255))

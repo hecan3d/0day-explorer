@@ -1,0 +1,200 @@
+const MAX_ENTITIES: i32 = 1024
+const INVALID_ENTITY_INDEX: u32 = 4294967295
+
+const COMP_NONE: u32 = 0
+const COMP_TRANSFORM: u32 = 1
+const COMP_RENDER_BOX: u32 = 2
+const COMP_PLANT_SLOT: u32 = 4
+const COMP_COMBAT_UNIT: u32 = 8
+const COMP_PROCESSOR_SLOT: u32 = 16
+
+struct EntityId:
+    index: u32 = 4294967295
+    generation: u32 = 0
+
+struct World:
+    alive: arr[u8, 1024]
+    generations: arr[u32, 1024]
+    component_mask: arr[u32, 1024]
+    free_indices: arr[u32, 1024]
+    free_count: u32 = 0
+    next_index: u32 = 0
+    alive_count: u32 = 0
+
+    # Transform SoA
+    tx_x: arr[f32, 1024]
+    tx_y: arr[f32, 1024]
+    tx_vx: arr[f32, 1024]
+    tx_vy: arr[f32, 1024]
+
+    # RenderBox SoA
+    rb_w: arr[f32, 1024]
+    rb_h: arr[f32, 1024]
+    rb_color: arr[u32, 1024]
+
+    # PlantSlot SoA
+    ps_plant_id: arr[u32, 1024]
+    ps_growth: arr[f32, 1024]
+    ps_mana_level: arr[f32, 1024]
+    ps_mutation: arr[f32, 1024]
+    ps_is_mature: arr[u8, 1024]
+    ps_low_mana: arr[u8, 1024]
+    ps_tile_x: arr[i32, 1024]
+    ps_tile_y: arr[i32, 1024]
+
+    # CombatUnit SoA
+    cu_hp: arr[f32, 1024]
+    cu_max_hp: arr[f32, 1024]
+    cu_faction: arr[u8, 1024]
+
+    # ProcessorSlot SoA
+    pr_input_item_id: arr[u32, 1024]
+    pr_input_count: arr[u32, 1024]
+    pr_output_item_id: arr[u32, 1024]
+    pr_output_count: arr[u32, 1024]
+    pr_craft_progress: arr[f32, 1024]
+    pr_active_recipe_id: arr[u32, 1024]
+    pr_tile_x: arr[i32, 1024]
+    pr_tile_y: arr[i32, 1024]
+
+fn ecs_init(world: ptr[World]):
+    world.free_count = 0 as u32
+    world.next_index = 0 as u32
+    world.alive_count = 0 as u32
+    for i in 0..MAX_ENTITIES:
+        world.alive[i] = 0 as u8
+        world.generations[i] = 1 as u32
+        world.component_mask[i] = COMP_NONE
+        world.free_indices[i] = 0 as u32
+
+        world.tx_x[i] = 0.0_f32
+        world.tx_y[i] = 0.0_f32
+        world.tx_vx[i] = 0.0_f32
+        world.tx_vy[i] = 0.0_f32
+
+        world.rb_w[i] = 0.0_f32
+        world.rb_h[i] = 0.0_f32
+        world.rb_color[i] = 0 as u32
+
+        world.ps_plant_id[i] = 0 as u32
+        world.ps_growth[i] = 0.0_f32
+        world.ps_mana_level[i] = 0.0_f32
+        world.ps_mutation[i] = 0.0_f32
+        world.ps_is_mature[i] = 0 as u8
+        world.ps_low_mana[i] = 0 as u8
+        world.ps_tile_x[i] = 0
+        world.ps_tile_y[i] = 0
+
+        world.cu_hp[i] = 0.0_f32
+        world.cu_max_hp[i] = 0.0_f32
+        world.cu_faction[i] = 0 as u8
+
+        world.pr_input_item_id[i] = 0 as u32
+        world.pr_input_count[i] = 0 as u32
+        world.pr_output_item_id[i] = 0 as u32
+        world.pr_output_count[i] = 0 as u32
+        world.pr_craft_progress[i] = 0.0_f32
+        world.pr_active_recipe_id[i] = 0 as u32
+        world.pr_tile_x[i] = 0
+        world.pr_tile_y[i] = 0
+
+fn entity_is_alive(world: ptr[World], id: EntityId) -> bool:
+    if id.index >= (MAX_ENTITIES as u32):
+        return false
+    let idx: i32 = id.index as i32
+    if world.alive[idx] == (0 as u8):
+        return false
+    return world.generations[idx] == id.generation
+
+fn entity_create_into(world: ptr[World], out_id: ptr[EntityId]):
+    let mut idx: u32 = INVALID_ENTITY_INDEX
+    if world.free_count > (0 as u32):
+        world.free_count = world.free_count - (1 as u32)
+        idx = world.free_indices[world.free_count as i32]
+    elif world.next_index < (MAX_ENTITIES as u32):
+        idx = world.next_index
+        world.next_index = world.next_index + (1 as u32)
+    else:
+        out_id.index = INVALID_ENTITY_INDEX
+        out_id.generation = 0 as u32
+        return
+
+    let i: i32 = idx as i32
+    world.alive[i] = 1 as u8
+    world.component_mask[i] = COMP_NONE
+    world.alive_count = world.alive_count + (1 as u32)
+    out_id.index = idx
+    out_id.generation = world.generations[i]
+
+fn entity_create(world: ptr[World]) -> EntityId:
+    let id = EntityId()
+    entity_create_into(world, &id)
+    return id
+
+fn entity_destroy(world: ptr[World], id: EntityId):
+    if not entity_is_alive(world, id):
+        return
+    let i: i32 = id.index as i32
+    world.alive[i] = 0 as u8
+    world.component_mask[i] = COMP_NONE
+    world.generations[i] = world.generations[i] + (1 as u32)
+    if world.generations[i] == (0 as u32):
+        world.generations[i] = 1 as u32
+    world.free_indices[world.free_count as i32] = id.index
+    world.free_count = world.free_count + (1 as u32)
+    if world.alive_count > (0 as u32):
+        world.alive_count = world.alive_count - (1 as u32)
+
+fn entity_add_transform(world: ptr[World], id: EntityId, x: f32, y: f32, vx: f32, vy: f32):
+    if not entity_is_alive(world, id):
+        return
+    let i: i32 = id.index as i32
+    world.tx_x[i] = x
+    world.tx_y[i] = y
+    world.tx_vx[i] = vx
+    world.tx_vy[i] = vy
+    world.component_mask[i] = world.component_mask[i] | COMP_TRANSFORM
+
+fn entity_add_render_box(world: ptr[World], id: EntityId, w: f32, h: f32, color: u32):
+    if not entity_is_alive(world, id):
+        return
+    let i: i32 = id.index as i32
+    world.rb_w[i] = w
+    world.rb_h[i] = h
+    world.rb_color[i] = color
+    world.component_mask[i] = world.component_mask[i] | COMP_RENDER_BOX
+
+fn entity_add_plant_slot(world: ptr[World], id: EntityId, plant_id: u32, growth: f32, mana_level: f32):
+    if not entity_is_alive(world, id):
+        return
+    let i: i32 = id.index as i32
+    world.ps_plant_id[i] = plant_id
+    world.ps_growth[i] = growth
+    world.ps_mana_level[i] = mana_level
+    world.ps_mutation[i] = 0.0_f32
+    world.ps_is_mature[i] = 0 as u8
+    world.ps_low_mana[i] = 0 as u8
+    world.component_mask[i] = world.component_mask[i] | COMP_PLANT_SLOT
+
+fn entity_add_processor_slot(world: ptr[World], id: EntityId, tile_x: i32, tile_y: i32):
+    if not entity_is_alive(world, id):
+        return
+    let i: i32 = id.index as i32
+    world.pr_input_item_id[i] = 0 as u32
+    world.pr_input_count[i] = 0 as u32
+    world.pr_output_item_id[i] = 0 as u32
+    world.pr_output_count[i] = 0 as u32
+    world.pr_craft_progress[i] = 0.0_f32
+    world.pr_active_recipe_id[i] = 0 as u32
+    world.pr_tile_x[i] = tile_x
+    world.pr_tile_y[i] = tile_y
+    world.component_mask[i] = world.component_mask[i] | COMP_PROCESSOR_SLOT
+
+fn entity_add_combat_unit(world: ptr[World], id: EntityId, hp: f32, max_hp: f32, faction: u8):
+    if not entity_is_alive(world, id):
+        return
+    let i: i32 = id.index as i32
+    world.cu_hp[i] = hp
+    world.cu_max_hp[i] = max_hp
+    world.cu_faction[i] = faction
+    world.component_mask[i] = world.component_mask[i] | COMP_COMBAT_UNIT

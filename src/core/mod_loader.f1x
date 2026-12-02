@@ -1,0 +1,306 @@
+import io
+import math
+import mem
+import strings
+import "ecs.f1x"
+import "engine.f1x"
+import "api.f1x"
+
+const MAX_MODS: i32 = 32
+const MAX_PLANTS: i32 = 128
+const MAX_RECIPES: i32 = 128
+const MAX_ABILITY_MODULES: i32 = 64
+
+extern "kernel32":
+    fn LoadLibraryA(lpLibFileName: ptr[void]) -> ptr[void]
+    fn GetProcAddress(hModule: ptr[void], lpProcName: ptr[void]) -> ptr[void]
+    fn FreeLibrary(hLibModule: ptr[void]) -> i32
+
+struct LoadedMod:
+    active: u8 = 0
+    handle: ptr[void]
+    callbacks: ModCallbacks
+
+struct ModRegistry:
+    world: ptr[World]
+    eng: ptr[EngineState]
+    api: EngineAPI
+    mods: arr[LoadedMod, 32]
+    mod_count: i32 = 0
+    plants: arr[PlantDef, 128]
+    plant_count: u32 = 0
+    recipes: arr[RecipeDef, 128]
+    recipe_count: u32 = 0
+    ability_modules: arr[AbilityModuleDef, 64]
+    ability_module_count: u32 = 0
+
+# Static 8-byte slot in .data holding ptr[ModRegistry] (zero-alloc in tick/event)
+@export
+let g_reg_addr: i64 = 0
+
+fn get_reg() -> ptr[ModRegistry]:
+    return (g_reg_addr as u64) as ptr[ModRegistry]
+
+fn api_log_info(msg: *u8):
+    if (msg as u64) == (0 as u64):
+        return
+    let s: str = f1ux_str_from_cstr(msg as ptr[void])
+    print(s)
+
+fn api_register_plant(plant_def: *PlantDef) -> u32:
+    let reg: ptr[ModRegistry] = get_reg()
+    if (plant_def as u64) == (0 as u64) or (reg as u64) == (0 as u64):
+        return 0 as u32
+    if reg.plant_count >= (MAX_PLANTS as u32):
+        return 0 as u32
+    let idx: i32 = reg.plant_count as i32
+    let new_id: u32 = reg.plant_count + (1 as u32)
+    reg.plants[idx].id = new_id
+    reg.plants[idx].name = plant_def.name
+    reg.plants[idx].req_mana_pressure = plant_def.req_mana_pressure
+    reg.plants[idx].growth_rate = plant_def.growth_rate
+    reg.plants[idx].mutation_target_id = plant_def.mutation_target_id
+    reg.plants[idx].mutation_threshold = plant_def.mutation_threshold
+    reg.plants[idx].min_temp = plant_def.min_temp
+    reg.plants[idx].max_temp = plant_def.max_temp
+    reg.plants[idx].req_spectrum = plant_def.req_spectrum
+    reg.plants[idx].req_toxicity = plant_def.req_toxicity
+    reg.plants[idx].yield_item_id = plant_def.yield_item_id
+    reg.plant_count = new_id
+    return new_id
+
+fn api_register_recipe(recipe_def: *RecipeDef) -> u32:
+    let reg: ptr[ModRegistry] = get_reg()
+    if (recipe_def as u64) == (0 as u64) or (reg as u64) == (0 as u64):
+        return 0 as u32
+    if reg.recipe_count >= (MAX_RECIPES as u32):
+        return 0 as u32
+    let idx: i32 = reg.recipe_count as i32
+    let new_id: u32 = reg.recipe_count + (1 as u32)
+    reg.recipes[idx].id = new_id
+    reg.recipes[idx].input_item_id = recipe_def.input_item_id
+    reg.recipes[idx].output_item_id = recipe_def.output_item_id
+    reg.recipes[idx].craft_time = recipe_def.craft_time
+    reg.recipes[idx].energy_cost = recipe_def.energy_cost
+    reg.recipe_count = new_id
+    return new_id
+
+fn api_register_ability_module(mod_def: *AbilityModuleDef) -> u32:
+    let reg: ptr[ModRegistry] = get_reg()
+    if (mod_def as u64) == (0 as u64) or (reg as u64) == (0 as u64):
+        return 0 as u32
+    if reg.ability_module_count >= (MAX_ABILITY_MODULES as u32):
+        return 0 as u32
+    let idx: i32 = reg.ability_module_count as i32
+    let new_id: u32 = reg.ability_module_count + (1 as u32)
+    reg.ability_modules[idx].id = new_id
+    reg.ability_modules[idx].name = mod_def.name
+    reg.ability_modules[idx].cooldown = mod_def.cooldown
+    reg.ability_modules[idx].mana_cost = mod_def.mana_cost
+    reg.ability_modules[idx].power = mod_def.power
+    reg.ability_modules[idx].kind = mod_def.kind
+    reg.ability_module_count = new_id
+    return new_id
+
+fn api_spawn_entity(world: *World, x: f32, y: f32, color: u32) -> EntityId:
+    if (world as u64) == (0 as u64):
+        return EntityId(index = INVALID_ENTITY_INDEX, generation = 0 as u32)
+    let eid = EntityId()
+    entity_create_into(world, &eid)
+    if not entity_is_alive(world, eid):
+        return eid
+
+    let mut vx: f32 = math.rand_range(-140.0_f32, 140.0_f32)
+    let mut vy: f32 = math.rand_range(-140.0_f32, 140.0_f32)
+    if math.abs(vx) < 25.0_f32:
+        vx = 80.0_f32
+    if math.abs(vy) < 25.0_f32:
+        vy = -80.0_f32
+
+    entity_add_transform(world, eid, x, y, vx, vy)
+    entity_add_render_box(world, eid, 26.0_f32, 26.0_f32, color)
+    return eid
+
+fn api_emit_event(event_type: u32, entity_a: u32, entity_b: u32, value: f32):
+    let reg: ptr[ModRegistry] = get_reg()
+    if (reg as u64) == (0 as u64) or (reg.eng as u64) == (0 as u64):
+        return
+    event_bus_push(&reg.eng.bus, event_type, entity_a, entity_b, value)
+
+fn mod_loader_init(world: ptr[World], eng: ptr[EngineState], reg: ptr[ModRegistry]):
+    let addr: i64 = (reg as u64) as i64
+    asm("mov qword ptr [rip + g_reg_addr], rax" : : "a"(addr))
+    reg.world = world
+    reg.eng = eng
+    reg.mod_count = 0
+    reg.plant_count = 0 as u32
+    reg.recipe_count = 0 as u32
+    reg.ability_module_count = 0 as u32
+    reg.ability_module_count = 0 as u32
+    reg.api = EngineAPI(
+        version: API_VERSION,
+        world: world,
+        log_info: api_log_info,
+        register_plant: api_register_plant,
+        register_recipe: api_register_recipe,
+        register_ability_module: api_register_ability_module,
+        spawn_entity: api_spawn_entity,
+        emit_event: api_emit_event
+    )
+    for i in 0..MAX_MODS:
+        reg.mods[i].active = 0 as u8
+        reg.mods[i].handle = 0 as ptr[void]
+
+fn is_f1x_file(name: str, ar: ptr[mem.Arena]) -> bool:
+    if strings.starts_with(name, "."):
+        return false
+    return strings.contains(name, ".f1x")
+
+fn compile_and_mount_mod(filename: str, ar: ptr[mem.Arena]) -> bool:
+    let reg: ptr[ModRegistry] = get_reg()
+    if (reg as u64) == (0 as u64) or reg.mod_count >= MAX_MODS:
+        print("[mod_loader] MAX_MODS reached, skipping:", filename)
+        return false
+
+    let parts: slice[str] = strings.split(filename, ".", ar)
+    let mod_name: str = parts[0]
+
+    let src_path: str = strings.concat("mods/", filename, ar)
+    let cache_prefix: str = strings.concat("mods/.cache/", mod_name, ar)
+    let dll_path: str = strings.concat(cache_prefix, ".dll", ar)
+    let hash_path: str = strings.concat(cache_prefix, ".sha256", ar)
+
+    let cur_hash: str = io.sha256(src_path, ar)
+    let mut need_compile: bool = true
+
+    if io.file_exists(dll_path) and io.file_exists(hash_path):
+        let cached_hash: str = strings.trim(io.read_file(hash_path, ar))
+        if cur_hash == cached_hash:
+            need_compile = false
+
+    if need_compile:
+        print("[mod_loader] Compiling mod:", src_path)
+        let c1: str = strings.concat("f1ux compile \"", src_path, ar)
+        let cmd: str = strings.concat(c1, "\" --shared", ar)
+        let rc: i32 = f1ux_run_command(cmd)
+        if rc != 0:
+            print("[mod_loader] Failed to compile mod:", src_path)
+            return false
+        let b1: str = strings.concat("mods/build/windows-x64/", mod_name, ar)
+        let built_dll: str = strings.concat(b1, ".dll", ar)
+        if io.file_exists(built_dll):
+            let _copied: bool = io.copy_file(built_dll, dll_path)
+        let _ok: bool = io.write_file(hash_path, cur_hash)
+    else:
+        print("[mod_loader] Using cached mod:", dll_path)
+
+    let handle: ptr[void] = LoadLibraryA(cstr(dll_path))
+    if (handle as u64) == (0 as u64):
+        print("[mod_loader] LoadLibraryA failed:", dll_path)
+        return false
+
+    let sym: ptr[void] = GetProcAddress(handle, cstr("mod_register"))
+    if (sym as u64) == (0 as u64):
+        print("[mod_loader] Missing mod_register symbol in:", dll_path)
+        let _freed: i32 = FreeLibrary(handle)
+        return false
+
+    let reg_fn = sym as fn(api: *EngineAPI, out_callbacks: *ModCallbacks) -> bool
+    let cb: ModCallbacks = ModCallbacks()
+    if not reg_fn(&reg.api, &cb):
+        print("[mod_loader] mod_register returned false:", filename)
+        let _freed: i32 = FreeLibrary(handle)
+        return false
+
+    if reg.api.version != API_VERSION:
+        print("[mod_loader] API version mismatch:", filename)
+        let _freed: i32 = FreeLibrary(handle)
+        return false
+
+    let idx: i32 = reg.mod_count
+    reg.mods[idx].active = 1 as u8
+    reg.mods[idx].handle = handle
+    reg.mods[idx].callbacks = cb
+    reg.mod_count = reg.mod_count + 1
+
+    if ((cb.on_init as ptr[void]) as u64) != (0 as u64):
+        cb.on_init(&reg.api)
+
+    return true
+
+fn mods_load_all():
+    let ar = mem.arena_create(128 * 1024)
+    defer ar.destroy()
+
+    if not io.is_dir("mods"):
+        let _mk_mods: bool = io.mkdir("mods")
+    if not io.is_dir("mods/.cache"):
+        let _mk_cache: bool = io.mkdir("mods/.cache")
+
+    let entries: slice[str] = io.list_dir("mods", ar)
+    for i in 0..entries.len:
+        let name: str = entries[i]
+        if is_f1x_file(name, ar):
+            let _loaded: bool = compile_and_mount_mod(name, ar)
+
+fn mods_dispatch_tick(dt: f32):
+    let reg: ptr[ModRegistry] = get_reg()
+    if (reg as u64) == (0 as u64):
+        return
+    for i in 0..reg.mod_count:
+        if reg.mods[i].active == (0 as u8):
+            continue
+        let cb: ModCallbacks = reg.mods[i].callbacks
+        if ((cb.on_tick as ptr[void]) as u64) != (0 as u64):
+            cb.on_tick(&reg.api, dt)
+
+fn mods_dispatch_event(event_type: u32, entity_a: u32, entity_b: u32, value: f32):
+    let reg: ptr[ModRegistry] = get_reg()
+    if (reg as u64) == (0 as u64):
+        return
+    for i in 0..reg.mod_count:
+        if reg.mods[i].active == (0 as u8):
+            continue
+        let cb: ModCallbacks = reg.mods[i].callbacks
+        if ((cb.on_event as ptr[void]) as u64) != (0 as u64):
+            cb.on_event(&reg.api, event_type, entity_a, entity_b, value)
+
+fn mods_flush_events():
+    let reg: ptr[ModRegistry] = get_reg()
+    if (reg as u64) == (0 as u64) or (reg.eng as u64) == (0 as u64):
+        return
+    while reg.eng.bus.count > (0 as u32):
+        let idx: i32 = reg.eng.bus.head as i32
+        let ev_type: u32 = reg.eng.bus.event_type[idx]
+        let ev_a: u32 = reg.eng.bus.entity_a[idx]
+        let ev_b: u32 = reg.eng.bus.entity_b[idx]
+        let ev_val: f32 = reg.eng.bus.value[idx]
+
+        reg.eng.bus.head = ((reg.eng.bus.head + (1 as u32)) % (MAX_EVENTS as u32))
+        reg.eng.bus.count = reg.eng.bus.count - (1 as u32)
+
+        mods_dispatch_event(ev_type, ev_a, ev_b, ev_val)
+
+fn mods_unload_all():
+    let reg: ptr[ModRegistry] = get_reg()
+    if (reg as u64) == (0 as u64):
+        return
+    for i in 0..reg.mod_count:
+        if reg.mods[i].active == (0 as u8):
+            continue
+        let cb: ModCallbacks = reg.mods[i].callbacks
+        if ((cb.on_unload as ptr[void]) as u64) != (0 as u64):
+            cb.on_unload(&reg.api)
+        if (reg.mods[i].handle as u64) != (0 as u64):
+            let _freed: i32 = FreeLibrary(reg.mods[i].handle)
+        reg.mods[i].active = 0 as u8
+        reg.mods[i].handle = 0 as ptr[void]
+    reg.mod_count = 0
+    reg.plant_count = 0 as u32
+    reg.recipe_count = 0 as u32
+    reg.ability_module_count = 0 as u32
+
+fn mods_reload_all():
+    print("[mod_loader] Reloading all mods...")
+    mods_unload_all()
+    mods_load_all()

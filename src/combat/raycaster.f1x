@@ -1,0 +1,321 @@
+import gfx
+import math
+import "dungeon_map.f1x"
+import "combat_system.f1x"
+import "sprite_atlas.f1x"
+
+const VIEW_X: f32 = 16.0_f32
+const VIEW_Y: f32 = 112.0_f32
+const VIEW_W: f32 = 768.0_f32
+const VIEW_H: f32 = 512.0_f32
+const RAY_COLS: i32 = 192
+const RAY_STEP: f32 = 4.0_f32
+const WALL_BANDS: i32 = 16
+const SPRITE_GRID: i32 = 16
+
+const SPRITE_ENEMY: u8 = 1
+const SPRITE_LOOT: u8 = 2
+const SPRITE_PROJ: u8 = 3
+const SPRITE_PARTICLE: u8 = 4
+
+struct BillboardSprite:
+    kind: u8 = 0
+    sub_idx: i32 = 0
+    x: f32 = 0.0_f32
+    y: f32 = 0.0_f32
+    dist_sq: f32 = 0.0_f32
+
+struct RaycasterState:
+    z_buffer: arr[f32, 192]
+    sprites: arr[BillboardSprite, 128]
+
+fn unpack_atlas_col(packed: u32, shade: f32, flash: bool) -> vec4:
+    if flash:
+        return gfx.rgba(255, 110, 110, 255)
+    let r: f32 = (((packed >> (24 as u32)) & (255 as u32)) as f32) * shade
+    let g: f32 = (((packed >> (16 as u32)) & (255 as u32)) as f32) * shade
+    let b: f32 = (((packed >> (8 as u32)) & (255 as u32)) as f32) * shade
+    return gfx.rgba(r as i32, g as i32, b as i32, 255)
+
+fn particle_color(is_spark: u8) -> vec4:
+    if is_spark != (0 as u8):
+        return gfx.rgba(250, 204, 21, 255)
+    return gfx.rgba(220, 38, 38, 255)
+
+fn raycaster_render(rc: ptr[RaycasterState], cs: ptr[CombatState], dmap: ptr[DungeonMap], atlas: ptr[SpriteAtlas], win: ptr[void]):
+    let half_h: f32 = VIEW_H * 0.5_f32
+
+    # Ceiling & floor depth gradient bands
+    for b in 0..4:
+        let frac: f32 = (b as f32) / 4.0_f32
+        let bh: f32 = half_h / 4.0_f32
+        let c_shade: i32 = (8.0_f32 + (1.0_f32 - frac) * 12.0_f32) as i32
+        win.draw_rect(VIEW_X, VIEW_Y + (b as f32) * bh, VIEW_W, bh + 1.0_f32, gfx.rgba(c_shade, c_shade + 4, c_shade + 10, 255), 0.0_f32)
+        let f_shade: i32 = (14.0_f32 + frac * 18.0_f32) as i32
+        win.draw_rect(VIEW_X, VIEW_Y + half_h + (b as f32) * bh, VIEW_W, bh + 1.0_f32, gfx.rgba(f_shade, f_shade + 5, f_shade + 12, 255), 0.0_f32)
+
+    let dir_x: f32 = math.cos(cs.yaw)
+    let dir_y: f32 = math.sin(cs.yaw)
+    let plane_x: f32 = -dir_y * 0.66_f32
+    let plane_y: f32 = dir_x * 0.66_f32
+    let flicker: f32 = 0.94_f32 + 0.06_f32 * math.sin(cs.total_time * 7.0_f32)
+
+    # 1. Textured DDA Wall Raycasting
+    for col in 0..RAY_COLS:
+        let cam_x: f32 = (2.0_f32 * (col as f32) / (RAY_COLS as f32)) - 1.0_f32
+        let ray_dx: f32 = dir_x + plane_x * cam_x
+        let ray_dy: f32 = dir_y + plane_y * cam_x
+
+        let mut map_x: i32 = cs.px as i32
+        let mut map_y: i32 = cs.py as i32
+
+        let mut delta_dx: f32 = 1000000.0_f32
+        let mut delta_dy: f32 = 1000000.0_f32
+        if math.abs(ray_dx) > 0.0001_f32:
+            delta_dx = math.abs(1.0_f32 / ray_dx)
+        if math.abs(ray_dy) > 0.0001_f32:
+            delta_dy = math.abs(1.0_f32 / ray_dy)
+
+        let mut step_x: i32 = 1
+        let mut step_y: i32 = 1
+        let mut side_dx: f32 = 0.0_f32
+        let mut side_dy: f32 = 0.0_f32
+
+        if ray_dx < 0.0_f32:
+            step_x = -1
+            side_dx = (cs.px - (map_x as f32)) * delta_dx
+        else:
+            step_x = 1
+            side_dx = ((map_x as f32) + 1.0_f32 - cs.px) * delta_dx
+
+        if ray_dy < 0.0_f32:
+            step_y = -1
+            side_dy = (cs.py - (map_y as f32)) * delta_dy
+        else:
+            step_y = 1
+            side_dy = ((map_y as f32) + 1.0_f32 - cs.py) * delta_dy
+
+        let mut hit: bool = false
+        let mut side: i32 = 0
+        let mut hit_tile: u8 = DMAP_WALL_CONCRETE
+        for _iter in 0..48:
+            if side_dx < side_dy:
+                side_dx = side_dx + delta_dx
+                map_x = map_x + step_x
+                side = 0
+            else:
+                side_dy = side_dy + delta_dy
+                map_y = map_y + step_y
+                side = 1
+            if not dmap_in_bounds(map_x, map_y):
+                hit = true
+                hit_tile = DMAP_WALL_CONCRETE
+                break
+            let t: u8 = dmap.tiles[dmap_idx(map_x, map_y)]
+            if t != DMAP_FLOOR:
+                hit = true
+                hit_tile = t
+                break
+
+        let mut perp_dist: f32 = 24.0_f32
+        if hit:
+            if side == 0:
+                perp_dist = side_dx - delta_dx
+            else:
+                perp_dist = side_dy - delta_dy
+        if perp_dist < 0.15_f32:
+            perp_dist = 0.15_f32
+        rc.z_buffer[col] = perp_dist
+
+        let mut wall_x: f32 = 0.0_f32
+        if side == 0:
+            wall_x = cs.py + perp_dist * ray_dy
+        else:
+            wall_x = cs.px + perp_dist * ray_dx
+        let tex_u_f: f32 = wall_x - math.floor(wall_x)
+        let tex_u: i32 = ((tex_u_f * 64.0_f32) as i32) & 63
+
+        let mut tex_id: i32 = TEX_CONCRETE
+        if hit_tile == DMAP_WALL_RUNIC:
+            tex_id = TEX_RUNE_WALL
+        elif hit_tile == DMAP_GATE_LOCKED or hit_tile == DMAP_GATE_OPEN:
+            tex_id = TEX_GATE
+
+        let mut shade: f32 = (1.0_f32 / (1.0_f32 + perp_dist * perp_dist * 0.045_f32)) * flicker
+        if side == 1:
+            shade = shade * 0.72_f32
+        if shade < 0.10_f32:
+            shade = 0.10_f32
+        elif shade > 1.0_f32:
+            shade = 1.0_f32
+
+        let line_h: f32 = VIEW_H / perp_dist
+        let raw_top: f32 = VIEW_Y + half_h - line_h * 0.5_f32
+        let band_h: f32 = line_h / (WALL_BANDS as f32)
+        let sx: f32 = VIEW_X + (col as f32) * RAY_STEP
+
+        for band in 0..WALL_BANDS:
+            let mut by: f32 = raw_top + (band as f32) * band_h
+            let mut bh: f32 = band_h + 0.5_f32
+            if by + bh <= VIEW_Y or by >= (VIEW_Y + VIEW_H):
+                continue
+            if by < VIEW_Y:
+                bh = bh - (VIEW_Y - by)
+                by = VIEW_Y
+            if by + bh > (VIEW_Y + VIEW_H):
+                bh = (VIEW_Y + VIEW_H) - by
+
+            let tex_v: i32 = (band * 4) & 63
+            let mut packed: u32 = atlas_sample_wall(atlas, tex_id, tex_u, tex_v)
+            if hit_tile == DMAP_GATE_OPEN and tex_u >= 26 and tex_u <= 37 and tex_v >= 16 and tex_v <= 31:
+                packed = atlas_rgba(45, 225, 125, 255)
+            win.draw_rect(sx, by, RAY_STEP, bh, unpack_atlas_col(packed, shade, false), 0.0_f32)
+
+    # 2. Collect & sort billboards (alive+dead enemies, loot, projectiles, particles)
+    let mut scount: i32 = 0
+    for i in 0..cs.enemy_count:
+        if cs.enemies[i].active != (0 as u8) and scount < 128:
+            let dx: f32 = cs.enemies[i].x - cs.px
+            let dy: f32 = cs.enemies[i].y - cs.py
+            rc.sprites[scount].kind = SPRITE_ENEMY
+            rc.sprites[scount].sub_idx = i
+            rc.sprites[scount].x = cs.enemies[i].x
+            rc.sprites[scount].y = cs.enemies[i].y
+            rc.sprites[scount].dist_sq = dx * dx + dy * dy
+            scount = scount + 1
+
+    for i in 0..cs.loot_count:
+        if cs.loot[i].active != (0 as u8) and scount < 128:
+            let dx: f32 = cs.loot[i].x - cs.px
+            let dy: f32 = cs.loot[i].y - cs.py
+            rc.sprites[scount].kind = SPRITE_LOOT
+            rc.sprites[scount].sub_idx = i
+            rc.sprites[scount].x = cs.loot[i].x
+            rc.sprites[scount].y = cs.loot[i].y
+            rc.sprites[scount].dist_sq = dx * dx + dy * dy
+            scount = scount + 1
+
+    for i in 0..MAX_PROJECTILES:
+        if cs.projectiles[i].active != (0 as u8) and scount < 128:
+            let dx: f32 = cs.projectiles[i].x - cs.px
+            let dy: f32 = cs.projectiles[i].y - cs.py
+            rc.sprites[scount].kind = SPRITE_PROJ
+            rc.sprites[scount].sub_idx = i
+            rc.sprites[scount].x = cs.projectiles[i].x
+            rc.sprites[scount].y = cs.projectiles[i].y
+            rc.sprites[scount].dist_sq = dx * dx + dy * dy
+            scount = scount + 1
+
+    for i in 0..MAX_PARTICLES:
+        if cs.particles[i].active != (0 as u8) and scount < 128:
+            let dx: f32 = cs.particles[i].x - cs.px
+            let dy: f32 = cs.particles[i].y - cs.py
+            rc.sprites[scount].kind = SPRITE_PARTICLE
+            rc.sprites[scount].sub_idx = i
+            rc.sprites[scount].x = cs.particles[i].x
+            rc.sprites[scount].y = cs.particles[i].y
+            rc.sprites[scount].dist_sq = dx * dx + dy * dy
+            scount = scount + 1
+
+    for i in 1..scount:
+        let key_k: u8 = rc.sprites[i].kind
+        let key_s: i32 = rc.sprites[i].sub_idx
+        let key_x: f32 = rc.sprites[i].x
+        let key_y: f32 = rc.sprites[i].y
+        let key_d: f32 = rc.sprites[i].dist_sq
+        let mut j: i32 = i - 1
+        while j >= 0 and rc.sprites[j].dist_sq < key_d:
+            rc.sprites[j + 1].kind = rc.sprites[j].kind
+            rc.sprites[j + 1].sub_idx = rc.sprites[j].sub_idx
+            rc.sprites[j + 1].x = rc.sprites[j].x
+            rc.sprites[j + 1].y = rc.sprites[j].y
+            rc.sprites[j + 1].dist_sq = rc.sprites[j].dist_sq
+            j = j - 1
+        rc.sprites[j + 1].kind = key_k
+        rc.sprites[j + 1].sub_idx = key_s
+        rc.sprites[j + 1].x = key_x
+        rc.sprites[j + 1].y = key_y
+        rc.sprites[j + 1].dist_sq = key_d
+
+    let inv_det: f32 = 1.0_f32 / (plane_x * dir_y - dir_x * plane_y)
+
+    # 3. Render sprites from 64x64 SpriteAtlas
+    for i in 0..scount:
+        let rx: f32 = rc.sprites[i].x - cs.px
+        let ry: f32 = rc.sprites[i].y - cs.py
+        let tx: f32 = inv_det * (dir_y * rx - dir_x * ry)
+        let ty: f32 = inv_det * (-plane_y * rx + plane_x * ry)
+        if ty <= 0.25_f32:
+            continue
+
+        let screen_cx: f32 = VIEW_X + VIEW_W * 0.5_f32 * (1.0_f32 + tx / ty)
+        let center_col: i32 = ((screen_cx - VIEW_X) / RAY_STEP) as i32
+        if center_col < 0 or center_col >= RAY_COLS:
+            continue
+        if ty >= rc.z_buffer[center_col]:
+            continue
+
+        let mut fog: f32 = 1.0_f32 / (1.0_f32 + ty * ty * 0.04_f32)
+        if fog < 0.20_f32:
+            fog = 0.20_f32
+
+        if rc.sprites[i].kind == SPRITE_ENEMY:
+            let ei: i32 = rc.sprites[i].sub_idx
+            let spr_h: f32 = VIEW_H / ty
+            let spr_w: f32 = spr_h * 0.85_f32
+            let top_y: f32 = VIEW_Y + half_h - spr_h * 0.45_f32
+            let left_x: f32 = screen_cx - spr_w * 0.5_f32
+            if left_x >= VIEW_X and (left_x + spr_w) <= (VIEW_X + VIEW_W):
+                let mut frame: i32 = FRAME_WALK0
+                if cs.enemies[ei].active == (2 as u8):
+                    frame = FRAME_DEAD
+                elif cs.enemies[ei].attack_cd > 1.2_f32:
+                    frame = FRAME_ATTACK
+                elif (((cs.total_time * 4.0_f32) as i32) % 2) == 1:
+                    frame = FRAME_WALK1
+
+                let flash: bool = cs.enemies[ei].hurt_timer > 0.0_f32
+                let cell_w: f32 = spr_w / (SPRITE_GRID as f32)
+                let cell_h: f32 = spr_h / (SPRITE_GRID as f32)
+                for sy in 0..SPRITE_GRID:
+                    let py: f32 = top_y + (sy as f32) * cell_h
+                    if py < VIEW_Y or (py + cell_h) > (VIEW_Y + VIEW_H):
+                        continue
+                    for sx in 0..SPRITE_GRID:
+                        let px_col: u32 = atlas_sample_enemy(atlas, cs.enemies[ei].kind, frame, sx * 4 + 2, sy * 4 + 2)
+                        if px_col != (0 as u32):
+                            win.draw_rect(left_x + (sx as f32) * cell_w, py, cell_w + 0.5_f32, cell_h + 0.5_f32, unpack_atlas_col(px_col, fog, flash), 0.0_f32)
+
+                if cs.enemies[ei].active == (1 as u8):
+                    let hp_pct: f32 = cs.enemies[ei].hp / cs.enemies[ei].max_hp
+                    let bar_y: f32 = top_y - 8.0_f32
+                    if bar_y > VIEW_Y:
+                        win.draw_rect(left_x, bar_y, spr_w, 5.0_f32, gfx.rgba(10, 12, 16, 220), 0.0_f32)
+                        win.draw_rect(left_x + 1.0_f32, bar_y + 1.0_f32, (spr_w - 2.0_f32) * hp_pct, 3.0_f32, gfx.rgba(239, 68, 68, 255), 0.0_f32)
+
+        elif rc.sprites[i].kind == SPRITE_LOOT:
+            let spr_s: f32 = (VIEW_H / ty) * 0.32_f32
+            let bob: f32 = math.sin(cs.total_time * 5.0_f32) * 5.0_f32
+            let cy: f32 = VIEW_Y + half_h + (VIEW_H / ty) * 0.22_f32 + bob
+            if screen_cx > VIEW_X + 10.0_f32 and screen_cx < (VIEW_X + VIEW_W - 10.0_f32):
+                win.draw_circle(screen_cx, cy, spr_s * 0.55_f32, gfx.rgba(0, 229, 255, 90))
+                win.draw_rect(screen_cx - spr_s * 0.35_f32, cy - spr_s * 0.35_f32, spr_s * 0.7_f32, spr_s * 0.7_f32, gfx.rgba(250, 204, 21, 255), 2.0_f32)
+
+        elif rc.sprites[i].kind == SPRITE_PROJ:
+            let spr_s: f32 = (VIEW_H / ty) * 0.28_f32
+            let cy: f32 = VIEW_Y + half_h
+            let pi: i32 = rc.sprites[i].sub_idx
+            if screen_cx > VIEW_X + 10.0_f32 and screen_cx < (VIEW_X + VIEW_W - 10.0_f32):
+                if cs.projectiles[pi].is_enemy != (0 as u8):
+                    win.draw_circle(screen_cx, cy, spr_s * 0.5_f32, gfx.rgba(239, 68, 68, 160))
+                    win.draw_circle(screen_cx, cy, spr_s * 0.25_f32, gfx.Color.Yellow)
+                else:
+                    win.draw_circle(screen_cx, cy, spr_s * 0.55_f32, gfx.rgba(213, 0, 249, 150))
+                    win.draw_circle(screen_cx, cy, spr_s * 0.30_f32, gfx.Color.White)
+
+        elif rc.sprites[i].kind == SPRITE_PARTICLE:
+            let pi: i32 = rc.sprites[i].sub_idx
+            let cy: f32 = VIEW_Y + half_h + (0.5_f32 - cs.particles[pi].z) * (VIEW_H / ty)
+            if screen_cx > VIEW_X + 4.0_f32 and screen_cx < (VIEW_X + VIEW_W - 4.0_f32) and cy > VIEW_Y and cy < (VIEW_Y + VIEW_H):
+                let pcol = particle_color(cs.particles[pi].is_spark)
+                win.draw_rect(screen_cx - 2.0_f32, cy - 2.0_f32, 4.0_f32, 4.0_f32, pcol, 0.0_f32)

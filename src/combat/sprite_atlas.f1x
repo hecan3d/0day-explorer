@@ -1,0 +1,206 @@
+import math
+
+const ATLAS_SIZE: i32 = 64
+const ATLAS_PIXELS: i32 = 4096
+
+const TEX_CONCRETE: i32 = 0
+const TEX_RUNE_WALL: i32 = 1
+const TEX_GATE: i32 = 2
+
+const ENEMY_STALKER: u8 = 0
+const ENEMY_ACOLYTE: u8 = 1
+const ENEMY_JUGGERNAUT: u8 = 2
+
+const FRAME_WALK0: i32 = 0
+const FRAME_WALK1: i32 = 1
+const FRAME_ATTACK: i32 = 2
+const FRAME_DEAD: i32 = 3
+
+struct SpriteAtlas:
+    tex_concrete: arr[u32, 4096]
+    tex_rune: arr[u32, 4096]
+    tex_gate: arr[u32, 4096]
+
+    # 3 enemy archetypes x 4 frames (walk0, walk1, attack, dead)
+    stalker_frames: arr[u32, 16384]
+    acolyte_frames: arr[u32, 16384]
+    jugg_frames: arr[u32, 16384]
+
+fn atlas_rgba(r: i32, g: i32, b: i32, a: i32) -> u32:
+    let ru: u32 = (r & 255) as u32
+    let gu: u32 = (g & 255) as u32
+    let bu: u32 = (b & 255) as u32
+    let au: u32 = (a & 255) as u32
+    return (ru << (24 as u32)) | (gu << (16 as u32)) | (bu << (8 as u32)) | au
+
+fn atlas_set(buf: ptr[u32], base: i32, x: i32, y: i32, col: u32):
+    if x >= 0 and x < ATLAS_SIZE and y >= 0 and y < ATLAS_SIZE:
+        buf[base + y * ATLAS_SIZE + x] = col
+
+fn atlas_rect(buf: ptr[u32], base: i32, rx: i32, ry: i32, rw: i32, rh: i32, col: u32):
+    for y in ry..(ry + rh):
+        for x in rx..(rx + rw):
+            atlas_set(buf, base, x, y, col)
+
+fn atlas_gen_walls(atlas: ptr[SpriteAtlas]):
+    # 1. TEX_CONCRETE: industrial panels, seams, rivets, scuffs
+    for y in 0..ATLAS_SIZE:
+        for x in 0..ATLAS_SIZE:
+            let mut v: i32 = 108 + (((x * 13 + y * 7) % 11) - 5)
+            if x == 0 or y == 0 or x == 31 or y == 31 or x == 63 or y == 63:
+                v = 48
+            elif x == 1 or y == 1 or x == 32 or y == 32:
+                v = 132
+            atlas.tex_concrete[y * ATLAS_SIZE + x] = atlas_rgba(v, v + 8, v + 18, 255)
+
+    # Corner rivets on concrete panels
+    let rivet = atlas_rgba(175, 185, 200, 255)
+    let mut rpts: arr[i32, 4] = [4, 27, 36, 59]
+    for iy in 0..4:
+        for ix in 0..4:
+            let rx: i32 = rpts[ix]
+            let ry: i32 = rpts[iy]
+            atlas.tex_concrete[ry * ATLAS_SIZE + rx] = rivet
+            atlas.tex_concrete[ry * ATLAS_SIZE + rx + 1] = rivet
+            atlas.tex_concrete[(ry + 1) * ATLAS_SIZE + rx] = rivet
+
+    # 2. TEX_RUNE_WALL: obsidian + copper busbars + cyan runes
+    let obs = atlas_rgba(32, 38, 54, 255)
+    let copper = atlas_rgba(175, 105, 45, 255)
+    let rune = atlas_rgba(0, 235, 255, 255)
+    for y in 0..ATLAS_SIZE:
+        for x in 0..ATLAS_SIZE:
+            let mut c: u32 = obs
+            if y == 10 or y == 11 or y == 52 or y == 53:
+                c = copper
+            elif (x >= 26 and x <= 37) and (y >= 16 and y <= 47):
+                if x == 26 or x == 37 or y == 16 or y == 47 or (x == 31 and y >= 22 and y <= 41) or (y == 31 and x >= 28 and x <= 35):
+                    c = rune
+            elif (x == 12 or x == 51) and (y >= 18 and y <= 45):
+                c = rune
+            atlas.tex_rune[y * ATLAS_SIZE + x] = c
+
+    # 3. TEX_GATE: steel door + yellow/black hazard stripe + lock indicator
+    for y in 0..ATLAS_SIZE:
+        for x in 0..ATLAS_SIZE:
+            let mut c: u32 = atlas_rgba(58, 66, 78, 255)
+            if x < 4 or x > 59 or y < 4 or y > 59:
+                c = atlas_rgba(28, 32, 38, 255)
+            elif y >= 48 and y <= 56:
+                if ((x / 8) % 2) == 0:
+                    c = atlas_rgba(234, 179, 8, 255)
+                else:
+                    c = atlas_rgba(18, 20, 24, 255)
+            elif x >= 26 and x <= 37 and y >= 18 and y <= 29:
+                c = atlas_rgba(220, 38, 38, 255)
+            atlas.tex_gate[y * ATLAS_SIZE + x] = c
+
+fn atlas_gen_stalker(atlas: ptr[SpriteAtlas]):
+    let body = atlas_rgba(175, 45, 70, 255)
+    let spine = atlas_rgba(0, 229, 255, 255)
+    let eye = atlas_rgba(255, 230, 60, 255)
+    for f in 0..4:
+        let base: i32 = f * ATLAS_PIXELS
+        for i in 0..ATLAS_PIXELS:
+            atlas.stalker_frames[base + i] = 0 as u32
+        if f == FRAME_DEAD:
+            atlas_rect(&atlas.stalker_frames[0], base, 10, 48, 44, 12, atlas_rgba(110, 30, 45, 255))
+            atlas_rect(&atlas.stalker_frames[0], base, 16, 46, 12, 4, spine)
+            continue
+        let mut stride: i32 = 0
+        if f == FRAME_WALK1:
+            stride = 4
+        elif f == FRAME_ATTACK:
+            stride = -4
+        # Crouched hound body, crystal spine, glowing eyes
+        atlas_rect(&atlas.stalker_frames[0], base, 16, 26, 32, 16, body)
+        atlas_rect(&atlas.stalker_frames[0], base, 20, 20, 6, 6, spine)
+        atlas_rect(&atlas.stalker_frames[0], base, 30, 18, 6, 8, spine)
+        atlas_rect(&atlas.stalker_frames[0], base, 40, 20, 6, 6, spine)
+        atlas_rect(&atlas.stalker_frames[0], base, 12, 24, 14, 12, body)
+        atlas_rect(&atlas.stalker_frames[0], base, 14, 28, 4, 4, eye)
+        atlas_rect(&atlas.stalker_frames[0], base, 16 + stride, 42, 8, 18, body)
+        atlas_rect(&atlas.stalker_frames[0], base, 38 - stride, 42, 8, 18, body)
+
+fn atlas_gen_acolyte(atlas: ptr[SpriteAtlas]):
+    let cloak = atlas_rgba(95, 45, 145, 255)
+    let trim = atlas_rgba(212, 175, 55, 255)
+    let staff = atlas_rgba(0, 235, 255, 255)
+    for f in 0..4:
+        let base: i32 = f * ATLAS_PIXELS
+        for i in 0..ATLAS_PIXELS:
+            atlas.acolyte_frames[base + i] = 0 as u32
+        if f == FRAME_DEAD:
+            atlas_rect(&atlas.acolyte_frames[0], base, 12, 48, 40, 12, atlas_rgba(60, 28, 95, 255))
+            atlas_rect(&atlas.acolyte_frames[0], base, 44, 46, 10, 4, staff)
+            continue
+        let mut bob: i32 = 0
+        if f == FRAME_WALK1:
+            bob = 3
+        # Tall cloaked silhouette + visor + glowing staff
+        atlas_rect(&atlas.acolyte_frames[0], base, 22, 8 + bob, 20, 16, cloak)
+        atlas_rect(&atlas.acolyte_frames[0], base, 25, 13 + bob, 14, 4, staff)
+        atlas_rect(&atlas.acolyte_frames[0], base, 16, 24 + bob, 32, 34, cloak)
+        atlas_rect(&atlas.acolyte_frames[0], base, 29, 24 + bob, 6, 32, trim)
+        # Staff
+        let mut staff_y: i32 = 14
+        if f == FRAME_ATTACK:
+            staff_y = 8
+        atlas_rect(&atlas.acolyte_frames[0], base, 50, staff_y, 4, 44, trim)
+        atlas_rect(&atlas.acolyte_frames[0], base, 48, staff_y - 4, 8, 8, staff)
+
+fn atlas_gen_juggernaut(atlas: ptr[SpriteAtlas]):
+    let armor = atlas_rgba(70, 82, 98, 255)
+    let plate = atlas_rgba(120, 134, 152, 255)
+    let visor = atlas_rgba(239, 68, 68, 255)
+    for f in 0..4:
+        let base: i32 = f * ATLAS_PIXELS
+        for i in 0..ATLAS_PIXELS:
+            atlas.jugg_frames[base + i] = 0 as u32
+        if f == FRAME_DEAD:
+            atlas_rect(&atlas.jugg_frames[0], base, 8, 44, 48, 16, armor)
+            atlas_rect(&atlas.jugg_frames[0], base, 20, 46, 14, 6, visor)
+            continue
+        let mut stride: i32 = 0
+        if f == FRAME_WALK1:
+            stride = 3
+        # Heavy armored mech + twin barrels + red visor
+        atlas_rect(&atlas.jugg_frames[0], base, 20, 8, 24, 14, plate)
+        atlas_rect(&atlas.jugg_frames[0], base, 24, 12, 16, 5, visor)
+        atlas_rect(&atlas.jugg_frames[0], base, 12, 22, 40, 24, armor)
+        atlas_rect(&atlas.jugg_frames[0], base, 18, 26, 28, 14, plate)
+        # Twin arm cannons
+        atlas_rect(&atlas.jugg_frames[0], base, 4, 24, 8, 18, plate)
+        atlas_rect(&atlas.jugg_frames[0], base, 52, 24, 8, 18, plate)
+        if f == FRAME_ATTACK:
+            atlas_rect(&atlas.jugg_frames[0], base, 5, 20, 6, 4, atlas_rgba(255, 220, 90, 255))
+            atlas_rect(&atlas.jugg_frames[0], base, 53, 20, 6, 4, atlas_rgba(255, 220, 90, 255))
+        # Heavy legs
+        atlas_rect(&atlas.jugg_frames[0], base, 16, 46 + stride, 12, 16, armor)
+        atlas_rect(&atlas.jugg_frames[0], base, 36, 46 - stride, 12, 16, armor)
+
+fn sprite_atlas_init(atlas: ptr[SpriteAtlas]):
+    atlas_gen_walls(atlas)
+    atlas_gen_stalker(atlas)
+    atlas_gen_acolyte(atlas)
+    atlas_gen_juggernaut(atlas)
+
+fn atlas_sample_wall(atlas: ptr[SpriteAtlas], tex_id: i32, u: i32, v: i32) -> u32:
+    let cu: i32 = u & 63
+    let cv: i32 = v & 63
+    let idx: i32 = cv * ATLAS_SIZE + cu
+    if tex_id == TEX_RUNE_WALL:
+        return atlas.tex_rune[idx]
+    if tex_id == TEX_GATE:
+        return atlas.tex_gate[idx]
+    return atlas.tex_concrete[idx]
+
+fn atlas_sample_enemy(atlas: ptr[SpriteAtlas], kind: u8, frame: i32, u: i32, v: i32) -> u32:
+    let cu: i32 = u & 63
+    let cv: i32 = v & 63
+    let idx: i32 = (frame & 3) * ATLAS_PIXELS + cv * ATLAS_SIZE + cu
+    if kind == ENEMY_ACOLYTE:
+        return atlas.acolyte_frames[idx]
+    if kind == ENEMY_JUGGERNAUT:
+        return atlas.jugg_frames[idx]
+    return atlas.stalker_frames[idx]

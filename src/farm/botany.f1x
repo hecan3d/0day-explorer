@@ -1,0 +1,134 @@
+import math
+import "../core/ecs.f1x"
+import "../core/engine.f1x"
+import "../core/api.f1x"
+import "../core/mod_loader.f1x"
+import "grid_network.f1x"
+
+const MANA_TOLERANCE: f32 = 15.0_f32
+const LOW_MANA_THRESHOLD: f32 = 5.0_f32
+const MUTATION_ACCUM_RATE: f32 = 0.35_f32
+
+fn botany_find_plant_idx(reg: ptr[ModRegistry], plant_id: u32) -> i32:
+    if (reg as u64) == (0 as u64):
+        return -1
+    let count: i32 = reg.plant_count as i32
+    for i in 0..count:
+        if reg.plants[i].id == plant_id:
+            return i
+    return -1
+
+fn botany_plant_seed(world: ptr[World], grid: ptr[FarmGrid], tx: i32, ty: i32, plant_id: u32) -> EntityId:
+    if not grid_in_bounds(tx, ty):
+        return EntityId(index = INVALID_ENTITY_INDEX, generation = 0 as u32)
+    let cidx: i32 = grid_idx(tx, ty)
+    if grid.cells[cidx].tile_type != TILE_PLANTER:
+        return EntityId(index = INVALID_ENTITY_INDEX, generation = 0 as u32)
+    if entity_is_alive(world, grid.cells[cidx].entity_ref):
+        return grid.cells[cidx].entity_ref
+
+    let eid = EntityId()
+    entity_create_into(world, &eid)
+    if not entity_is_alive(world, eid):
+        return eid
+
+    entity_add_plant_slot(world, eid, plant_id, 0.0_f32, grid.cells[cidx].mana_pressure)
+    let ei: i32 = eid.index as i32
+    world.ps_tile_x[ei] = tx
+    world.ps_tile_y[ei] = ty
+    grid.cells[cidx].entity_ref.index = eid.index
+    grid.cells[cidx].entity_ref.generation = eid.generation
+    return eid
+
+fn botany_try_auto_harvest(world: ptr[World], grid: ptr[FarmGrid], eng: ptr[EngineState], ei: i32, tx: i32, ty: i32, yield_id: u32) -> bool:
+    # Try pushing mature yield onto an adjacent empty conveyor
+    let mut ox: arr[i32, 4] = [1, 0, -1, 0]
+    let mut oy: arr[i32, 4] = [0, 1, 0, -1]
+    for k in 0..4:
+        let nx: i32 = tx + ox[k]
+        let ny: i32 = ty + oy[k]
+        if grid_in_bounds(nx, ny):
+            let nidx: i32 = grid_idx(nx, ny)
+            if grid.cells[nidx].tile_type == TILE_CONVEYOR and grid.cells[nidx].conveyor_item == ITEM_NONE:
+                grid.cells[nidx].conveyor_item = yield_id
+                world.ps_growth[ei] = 0.0_f32
+                world.ps_is_mature[ei] = 0 as u8
+                world.ps_mutation[ei] = 0.0_f32
+                event_bus_push(&eng.bus, EVENT_PLANT_HARVESTED, ei as u32, yield_id, 1.0_f32)
+                return true
+    return false
+
+fn botany_tick(world: ptr[World], grid: ptr[FarmGrid], reg: ptr[ModRegistry], eng: ptr[EngineState], dt: f32):
+    let limit: i32 = world.next_index as i32
+    for i in 0..limit:
+        if world.alive[i] == (0 as u8):
+            continue
+        if (world.component_mask[i] & COMP_PLANT_SLOT) == (0 as u32):
+            continue
+
+        let tx: i32 = world.ps_tile_x[i]
+        let ty: i32 = world.ps_tile_y[i]
+        if not grid_in_bounds(tx, ty):
+            continue
+
+        let cidx: i32 = grid_idx(tx, ty)
+        let pressure: f32 = grid.cells[cidx].mana_pressure
+        let temp: f32 = grid.cells[cidx].temperature
+        let tox: f32 = grid.cells[cidx].toxicity
+        let lamp: u8 = grid.cells[cidx].lamp_mode
+        world.ps_mana_level[i] = pressure
+
+        let pidx: i32 = botany_find_plant_idx(reg, world.ps_plant_id[i])
+        if pidx < 0:
+            continue
+
+        let req_p: f32 = reg.plants[pidx].req_mana_pressure
+        let grate: f32 = reg.plants[pidx].growth_rate
+        let mut_target: u32 = reg.plants[pidx].mutation_target_id
+        let mut_thresh: f32 = reg.plants[pidx].mutation_threshold
+        let min_t: f32 = reg.plants[pidx].min_temp
+        let max_t: f32 = reg.plants[pidx].max_temp
+        let req_spec: u8 = reg.plants[pidx].req_spectrum
+        let req_tox: f32 = reg.plants[pidx].req_toxicity
+        let mut yield_id: u32 = reg.plants[pidx].yield_item_id
+        if yield_id == (0 as u32):
+            yield_id = world.ps_plant_id[i]
+
+        let light_ok: bool = (lamp != SPECTRUM_OFF) and (req_spec == SPECTRUM_OFF or lamp == req_spec)
+        let temp_ok: bool = (temp >= min_t) and (temp <= max_t)
+        let tox_ok: bool = tox >= req_tox
+
+        if pressure < LOW_MANA_THRESHOLD:
+            world.ps_low_mana[i] = 1 as u8
+            if light_ok and temp_ok and tox_ok and world.ps_is_mature[i] == (0 as u8):
+                world.ps_growth[i] = world.ps_growth[i] + (grate * 0.1_f32 * dt)
+        else:
+            world.ps_low_mana[i] = 0 as u8
+            if light_ok and temp_ok and tox_ok and world.ps_is_mature[i] == (0 as u8):
+                let diff: f32 = math.abs(pressure - req_p)
+                if diff <= MANA_TOLERANCE:
+                    let mut next_p: f32 = pressure - (8.0_f32 * dt)
+                    if next_p < 0.0_f32:
+                        next_p = 0.0_f32
+                    grid.cells[cidx].mana_pressure = next_p
+                    world.ps_growth[i] = world.ps_growth[i] + (grate * dt)
+                else:
+                    let mut next_p: f32 = pressure - (4.0_f32 * dt)
+                    if next_p < 0.0_f32:
+                        next_p = 0.0_f32
+                    grid.cells[cidx].mana_pressure = next_p
+                    world.ps_growth[i] = world.ps_growth[i] + (grate * 0.35_f32 * dt)
+
+        if world.ps_growth[i] >= 1.0_f32:
+            world.ps_growth[i] = 1.0_f32
+            world.ps_is_mature[i] = 1 as u8
+            let _auto_h: bool = botany_try_auto_harvest(world, grid, eng, i, tx, ty, yield_id)
+
+        if mut_target != (0 as u32) and pressure > mut_thresh:
+            world.ps_mutation[i] = world.ps_mutation[i] + (MUTATION_ACCUM_RATE * dt)
+            if world.ps_mutation[i] >= 1.0_f32:
+                world.ps_plant_id[i] = mut_target
+                world.ps_growth[i] = 0.0_f32
+                world.ps_mutation[i] = 0.0_f32
+                world.ps_is_mature[i] = 0 as u8
+                event_bus_push(&eng.bus, EVENT_PLANT_MUTATED, i as u32, mut_target, pressure)

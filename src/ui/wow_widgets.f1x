@@ -1,0 +1,78 @@
+import gfx
+
+fn draw_outline_rect(win: ptr[void], x: f32, y: f32, w: f32, h: f32, t: f32, col: vec4):
+    win.draw_rect(x, y, w, t, col, 0.0_f32)
+    win.draw_rect(x, y + h - t, w, t, col, 0.0_f32)
+    win.draw_rect(x, y, t, h, col, 0.0_f32)
+    win.draw_rect(x + w - t, y, t, h, col, 0.0_f32)
+
+fn draw_wow_panel(win: ptr[void], x: f32, y: f32, w: f32, h: f32):
+    # WotLK dark-blue translucent background (0xE60D131F -> RGBA 13, 19, 31, 230)
+    let bg_col = gfx.rgba(13, 19, 31, 230)
+    # Outer dark contour (0xFF0A0C10)
+    let dark_col = gfx.rgba(10, 12, 16, 255)
+    # Golden-bronze border (0xFF8C734B)
+    let bronze_col = gfx.rgba(140, 115, 75, 255)
+    # Inner gold highlight (0xFFD4AF37)
+    let gold_col = gfx.rgba(212, 175, 55, 255)
+
+    win.draw_rect(x, y, w, h, bg_col, 2.0_f32)
+    draw_outline_rect(win, x, y, w, h, 2.0_f32, dark_col)
+    draw_outline_rect(win, x + 2.0_f32, y + 2.0_f32, w - 4.0_f32, h - 4.0_f32, 2.0_f32, bronze_col)
+    draw_outline_rect(win, x + 4.0_f32, y + 4.0_f32, w - 8.0_f32, h - 8.0_f32, 1.0_f32, gold_col)
+
+    # Corner rivets (3x3 px)
+    win.draw_rect(x + 2.0_f32, y + 2.0_f32, 3.0_f32, 3.0_f32, gold_col, 0.0_f32)
+    win.draw_rect(x + w - 5.0_f32, y + 2.0_f32, 3.0_f32, 3.0_f32, gold_col, 0.0_f32)
+    win.draw_rect(x + 2.0_f32, y + h - 5.0_f32, 3.0_f32, 3.0_f32, gold_col, 0.0_f32)
+    win.draw_rect(x + w - 5.0_f32, y + h - 5.0_f32, 3.0_f32, 3.0_f32, gold_col, 0.0_f32)
+
+fn draw_wow_bar(win: ptr[void], x: f32, y: f32, w: f32, h: f32, pct: f32, fill_color: vec4, label: str):
+    let mut clamped: f32 = pct
+    if clamped < 0.0_f32:
+        clamped = 0.0_f32
+    elif clamped > 1.0_f32:
+        clamped = 1.0_f32
+
+    let track_col = gfx.rgba(10, 12, 18, 240)
+    let border_col = gfx.rgba(140, 115, 75, 255)
+    let shine_col = gfx.rgba(255, 255, 255, 48)
+
+    win.draw_rect(x, y, w, h, track_col, 1.0_f32)
+    let inner_w: f32 = (w - 4.0_f32) * clamped
+    if inner_w > 1.0_f32:
+        win.draw_rect(x + 2.0_f32, y + 2.0_f32, inner_w, h - 4.0_f32, fill_color, 1.0_f32)
+        # Top third glossy highlight
+        let shine_h: f32 = (h - 4.0_f32) * 0.35_f32
+        if shine_h >= 1.0_f32:
+            win.draw_rect(x + 2.0_f32, y + 2.0_f32, inner_w, shine_h, shine_col, 0.0_f32)
+
+    draw_outline_rect(win, x, y, w, h, 1.0_f32, border_col)
+    let text_y: f32 = y + (h - 11.0_f32) * 0.5_f32
+    win.text(label, x + 8.0_f32, text_y, 11.0_f32, gfx.Color.White)
+
+fn draw_wow_slot(win: ptr[void], x: f32, y: f32, size: f32, hotkey: str, tag: str, icon_color: vec4, is_active: bool):
+    let slot_bg = gfx.rgba(18, 22, 30, 240)
+    let metal_border = gfx.rgba(100, 110, 125, 255)
+    let gold_glow = gfx.rgba(255, 215, 0, 255)
+    let dark_col = gfx.rgba(10, 12, 16, 255)
+
+    win.draw_rect(x, y, size, size, slot_bg, 2.0_f32)
+
+    # Procedural icon inside slot
+    let pad: f32 = 8.0_f32
+    let iw: f32 = size - pad * 2.0_f32
+    win.draw_rect(x + pad, y + pad, iw, iw, icon_color, 3.0_f32)
+    win.draw_rect(x + pad + 2.0_f32, y + pad + 2.0_f32, iw - 4.0_f32, 4.0_f32, gfx.rgba(255, 255, 255, 55), 1.0_f32)
+    draw_outline_rect(win, x + pad, y + pad, iw, iw, 1.0_f32, dark_col)
+
+    # Frame border
+    draw_outline_rect(win, x, y, size, size, 1.0_f32, dark_col)
+    if is_active:
+        draw_outline_rect(win, x + 1.0_f32, y + 1.0_f32, size - 2.0_f32, size - 2.0_f32, 2.0_f32, gold_glow)
+    else:
+        draw_outline_rect(win, x + 1.0_f32, y + 1.0_f32, size - 2.0_f32, size - 2.0_f32, 1.0_f32, metal_border)
+
+    # Hotkey in top-right, short tag in bottom-left
+    win.text(hotkey, x + size - 11.0_f32, y + 2.0_f32, 10.0_f32, gfx.Color.Yellow)
+    win.text(tag, x + 4.0_f32, y + size - 12.0_f32, 9.0_f32, gfx.Color.White)

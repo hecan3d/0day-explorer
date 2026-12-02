@@ -1,0 +1,120 @@
+import math
+
+const DUNGEON_W: i32 = 24
+const DUNGEON_H: i32 = 24
+const DUNGEON_CELLS: i32 = 576
+
+const DMAP_FLOOR: u8 = 0
+const DMAP_WALL_CONCRETE: u8 = 1
+const DMAP_WALL_RUNIC: u8 = 2
+const DMAP_GATE_LOCKED: u8 = 3
+const DMAP_GATE_OPEN: u8 = 4
+
+struct DungeonRoom:
+    x: i32 = 0
+    y: i32 = 0
+    w: i32 = 0
+    h: i32 = 0
+    cx: i32 = 0
+    cy: i32 = 0
+
+struct DungeonMap:
+    tiles: arr[u8, 576]
+    rooms: arr[DungeonRoom, 5]
+    room_count: i32 = 0
+    spawn_x: f32 = 3.5_f32
+    spawn_y: f32 = 3.5_f32
+    gate_x: i32 = 20
+    gate_y: i32 = 20
+    enemy_spawn_x: arr[f32, 8]
+    enemy_spawn_y: arr[f32, 8]
+    enemy_spawn_count: i32 = 0
+
+fn dmap_in_bounds(x: i32, y: i32) -> bool:
+    return x >= 0 and x < DUNGEON_W and y >= 0 and y < DUNGEON_H
+
+fn dmap_idx(x: i32, y: i32) -> i32:
+    return y * DUNGEON_W + x
+
+fn dmap_is_solid(dmap: ptr[DungeonMap], x: i32, y: i32) -> bool:
+    if not dmap_in_bounds(x, y):
+        return true
+    let t: u8 = dmap.tiles[dmap_idx(x, y)]
+    return t != DMAP_FLOOR and t != DMAP_GATE_OPEN
+
+fn dmap_carve_room(dmap: ptr[DungeonMap], rx: i32, ry: i32, rw: i32, rh: i32):
+    for y in ry..(ry + rh):
+        for x in rx..(rx + rw):
+            if x > 0 and x < (DUNGEON_W - 1) and y > 0 and y < (DUNGEON_H - 1):
+                dmap.tiles[dmap_idx(x, y)] = DMAP_FLOOR
+
+fn dmap_carve_corridor(dmap: ptr[DungeonMap], x1: i32, y1: i32, x2: i32, y2: i32):
+    let mut cx: i32 = x1
+    let mut cy: i32 = y1
+    while cx != x2:
+        dmap_carve_room(dmap, cx, cy, 2, 2)
+        if cx < x2:
+            cx = cx + 1
+        else:
+            cx = cx - 1
+    while cy != y2:
+        dmap_carve_room(dmap, cx, cy, 2, 2)
+        if cy < y2:
+            cy = cy + 1
+        else:
+            cy = cy - 1
+    dmap_carve_room(dmap, x2, y2, 2, 2)
+
+fn dungeon_generate(dmap: ptr[DungeonMap]):
+    for i in 0..DUNGEON_CELLS:
+        dmap.tiles[i] = DMAP_WALL_CONCRETE
+
+    dmap.room_count = 5
+    # 5 rooms laid out across the 24x24 sector with slight random jitter
+    let j0: i32 = math.rand_i32(0, 1)
+    let j1: i32 = math.rand_i32(0, 1)
+    let j2: i32 = math.rand_i32(0, 1)
+    let j3: i32 = math.rand_i32(0, 1)
+
+    dmap.rooms[0] = DungeonRoom(x: 2, y: 2, w: 5, h: 5, cx: 4, cy: 4)
+    dmap.rooms[1] = DungeonRoom(x: 10 + j0, y: 2 + j1, w: 5, h: 5, cx: 12 + j0, cy: 4 + j1)
+    dmap.rooms[2] = DungeonRoom(x: 16, y: 8 + j2, w: 5, h: 5, cx: 18, cy: 10 + j2)
+    dmap.rooms[3] = DungeonRoom(x: 7 + j3, y: 12, w: 6, h: 5, cx: 10 + j3, cy: 14)
+    dmap.rooms[4] = DungeonRoom(x: 16, y: 17, w: 6, h: 5, cx: 19, cy: 19)
+
+    for r in 0..5:
+        dmap_carve_room(dmap, dmap.rooms[r].x, dmap.rooms[r].y, dmap.rooms[r].w, dmap.rooms[r].h)
+
+    for r in 0..4:
+        dmap_carve_corridor(dmap, dmap.rooms[r].cx, dmap.rooms[r].cy, dmap.rooms[r + 1].cx, dmap.rooms[r + 1].cy)
+
+    # Add runic pillars inside larger rooms
+    dmap.tiles[dmap_idx(dmap.rooms[1].x + 1, dmap.rooms[1].y + 1)] = DMAP_WALL_RUNIC
+    dmap.tiles[dmap_idx(dmap.rooms[3].x + 1, dmap.rooms[3].y + 1)] = DMAP_WALL_RUNIC
+    dmap.tiles[dmap_idx(dmap.rooms[3].x + 4, dmap.rooms[3].y + 3)] = DMAP_WALL_RUNIC
+    dmap.tiles[dmap_idx(dmap.rooms[4].x + 1, dmap.rooms[4].y + 1)] = DMAP_WALL_RUNIC
+
+    # Player spawn in Room 0
+    dmap.spawn_x = (dmap.rooms[0].cx as f32) + 0.5_f32
+    dmap.spawn_y = (dmap.rooms[0].cy as f32) + 0.5_f32
+
+    # Locked evacuation gate on far wall of Room 4
+    dmap.gate_x = dmap.rooms[4].x + dmap.rooms[4].w
+    dmap.gate_y = dmap.rooms[4].cy
+    if dmap_in_bounds(dmap.gate_x, dmap.gate_y):
+        dmap.tiles[dmap_idx(dmap.gate_x, dmap.gate_y)] = DMAP_GATE_LOCKED
+
+    # 6 Enemy spawns across rooms 1..4
+    dmap.enemy_spawn_count = 6
+    dmap.enemy_spawn_x[0] = (dmap.rooms[1].cx as f32) + 0.5_f32
+    dmap.enemy_spawn_y[0] = (dmap.rooms[1].cy as f32) + 0.5_f32
+    dmap.enemy_spawn_x[1] = (dmap.rooms[2].cx as f32) + 0.5_f32
+    dmap.enemy_spawn_y[1] = (dmap.rooms[2].cy as f32) + 0.5_f32
+    dmap.enemy_spawn_x[2] = (dmap.rooms[2].cx as f32) - 0.8_f32
+    dmap.enemy_spawn_y[2] = (dmap.rooms[2].cy as f32) + 0.8_f32
+    dmap.enemy_spawn_x[3] = (dmap.rooms[3].cx as f32) + 0.5_f32
+    dmap.enemy_spawn_y[3] = (dmap.rooms[3].cy as f32) + 0.5_f32
+    dmap.enemy_spawn_x[4] = (dmap.rooms[4].cx as f32) - 0.5_f32
+    dmap.enemy_spawn_y[4] = (dmap.rooms[4].cy as f32) - 0.5_f32
+    dmap.enemy_spawn_x[5] = (dmap.rooms[4].cx as f32) + 0.8_f32
+    dmap.enemy_spawn_y[5] = (dmap.rooms[4].cy as f32) + 0.5_f32

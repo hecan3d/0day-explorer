@@ -1,0 +1,11 @@
+build/
+mods/.cache/
+mods/build/
+examples/build/
+f1ux/
+*.exe
+*.obj
+*.pdb
+*.dll
+*.o
+*.s

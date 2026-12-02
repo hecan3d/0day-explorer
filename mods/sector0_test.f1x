@@ -1,0 +1,111 @@
+import "../src/core/ecs.f1x"
+import "../src/core/api.f1x"
+
+const EVENT_ENTITY_DESTROYED: u32 = 2
+const EVENT_PIPE_OVERLOAD: u32 = 4
+const EVENT_PLANT_MUTATED: u32 = 5
+const EVENT_ITEM_CRAFTED: u32 = 6
+
+fn sector0_on_init(api: *EngineAPI):
+    api.log_info(cstr("[0day#explorer] mounted: sector0_test.f1x (5 crops + recipes)") as *u8)
+
+    # 1: Storm Moss (UV, 15..35 C) -> mutates into 2 (Arc Lichen)
+    let storm_moss = PlantDef(
+        id: 0 as u32, name: cstr("Storm Moss") as *u8,
+        req_mana_pressure: 40.0_f32, growth_rate: 0.25_f32,
+        mutation_target_id: 2 as u32, mutation_threshold: 95.0_f32,
+        min_temp: 15.0_f32, max_temp: 35.0_f32, req_spectrum: 1 as u8, req_toxicity: 0.0_f32, yield_item_id: 1 as u32
+    )
+    let _p1: u32 = api.register_plant(&storm_moss)
+
+    # 2: Unstable Arc Lichen -> Condensate (101)
+    let arc_lichen = PlantDef(
+        id: 0 as u32, name: cstr("Unstable Arc Lichen") as *u8,
+        req_mana_pressure: 80.0_f32, growth_rate: 0.20_f32,
+        mutation_target_id: 0 as u32, mutation_threshold: 150.0_f32,
+        min_temp: 10.0_f32, max_temp: 50.0_f32, req_spectrum: 0 as u8, req_toxicity: 0.0_f32, yield_item_id: 2 as u32
+    )
+    let lichen_id: u32 = api.register_plant(&arc_lichen)
+
+    # 3: Silicon Fern (IR=2, 40..75 C) -> Bio-Wafer (3) -> Pulse Cells (102)
+    let silicon_fern = PlantDef(
+        id: 0 as u32, name: cstr("Silicon Fern") as *u8,
+        req_mana_pressure: 35.0_f32, growth_rate: 0.25_f32,
+        mutation_target_id: 0 as u32, mutation_threshold: 150.0_f32,
+        min_temp: 40.0_f32, max_temp: 75.0_f32, req_spectrum: 2 as u8, req_toxicity: 0.0_f32, yield_item_id: 3 as u32
+    )
+    let fern_id: u32 = api.register_plant(&silicon_fern)
+
+    # 4: Cryo Lotus (UV=1, -10..10 C) -> Cryo Gel (4) -> Coolant Charge (103)
+    let cryo_lotus = PlantDef(
+        id: 0 as u32, name: cstr("Cryo Lotus") as *u8,
+        req_mana_pressure: 45.0_f32, growth_rate: 0.22_f32,
+        mutation_target_id: 0 as u32, mutation_threshold: 150.0_f32,
+        min_temp: -10.0_f32, max_temp: 10.0_f32, req_spectrum: 1 as u8, req_toxicity: 0.0_f32, yield_item_id: 4 as u32
+    )
+    let cryo_id: u32 = api.register_plant(&cryo_lotus)
+
+    # 5: Hemo-Polyp (Any light=0, toxicity > 15.0) -> Mutagen Cap (5) -> Med-Stim (104)
+    let hemo_polyp = PlantDef(
+        id: 0 as u32, name: cstr("Hemo-Polyp") as *u8,
+        req_mana_pressure: 30.0_f32, growth_rate: 0.22_f32,
+        mutation_target_id: 0 as u32, mutation_threshold: 150.0_f32,
+        min_temp: 5.0_f32, max_temp: 45.0_f32, req_spectrum: 0 as u8, req_toxicity: 15.0_f32, yield_item_id: 5 as u32
+    )
+    let hemo_id: u32 = api.register_plant(&hemo_polyp)
+
+    # 6: Void Vine (AETHER=3) -> Void Core (105)
+    let void_vine = PlantDef(
+        id: 0 as u32, name: cstr("Void Vine") as *u8,
+        req_mana_pressure: 60.0_f32, growth_rate: 0.18_f32,
+        mutation_target_id: 0 as u32, mutation_threshold: 150.0_f32,
+        min_temp: 0.0_f32, max_temp: 40.0_f32, req_spectrum: 3 as u8, req_toxicity: 0.0_f32, yield_item_id: 105 as u32
+    )
+    let _void_id: u32 = api.register_plant(&void_vine)
+
+    # Recipes: 101 Condensate, 102 Pulse Cells, 103 Coolant Charge, 104 Med-Stim
+    let r1 = RecipeDef(id: 0 as u32, input_item_id: lichen_id, output_item_id: 101 as u32, craft_time: 2.0_f32, energy_cost: 20.0_f32)
+    let r2 = RecipeDef(id: 0 as u32, input_item_id: fern_id, output_item_id: 102 as u32, craft_time: 1.5_f32, energy_cost: 20.0_f32)
+    let r3 = RecipeDef(id: 0 as u32, input_item_id: cryo_id, output_item_id: 103 as u32, craft_time: 2.0_f32, energy_cost: 20.0_f32)
+    let r4 = RecipeDef(id: 0 as u32, input_item_id: hemo_id, output_item_id: 104 as u32, craft_time: 2.0_f32, energy_cost: 20.0_f32)
+    let _rr1: u32 = api.register_recipe(&r1)
+    let _rr2: u32 = api.register_recipe(&r2)
+    let _rr3: u32 = api.register_recipe(&r3)
+    let _rr4: u32 = api.register_recipe(&r4)
+
+    # Custom ability module registered via EngineAPI
+    let mod_arc = AbilityModuleDef(
+        id: 0 as u32, name: cstr("Arc Discharge") as *u8,
+        cooldown: 3.5_f32, mana_cost: 10.0_f32, power: 55.0_f32, kind: 0 as u32
+    )
+    let _am: u32 = api.register_ability_module(&mod_arc)
+
+fn sector0_on_tick(api: *EngineAPI, dt: f32):
+    if dt < 0.0_f32:
+        api.log_info(cstr("[sector0_test] invalid dt") as *u8)
+
+fn sector0_on_event(api: *EngineAPI, event_type: u32, entity_a: u32, entity_b: u32, value: f32):
+    if event_type == EVENT_ENTITY_DESTROYED:
+        api.log_info(cstr("[sector0_test] EVENT_ENTITY_DESTROYED") as *u8)
+    elif event_type == EVENT_PLANT_MUTATED:
+        api.log_info(cstr("[sector0_test] Storm Moss mutated into Unstable Arc Lichen!") as *u8)
+    elif event_type == EVENT_ITEM_CRAFTED:
+        api.log_info(cstr("[sector0_test] Crafted item in Alchemical Press!") as *u8)
+    elif event_type == EVENT_PIPE_OVERLOAD:
+        api.log_info(cstr("[sector0_test] WARNING: Pipe overload (>130.0)!") as *u8)
+
+fn sector0_on_unload(api: *EngineAPI):
+    api.log_info(cstr("[0day#explorer] unloaded: sector0_test.f1x") as *u8)
+
+@export
+fn mod_register(api: *EngineAPI, out_callbacks: *ModCallbacks) -> bool:
+    if (api as u64) == (0 as u64) or (out_callbacks as u64) == (0 as u64):
+        return false
+    if api.version != API_VERSION:
+        return false
+
+    out_callbacks.on_init = sector0_on_init
+    out_callbacks.on_tick = sector0_on_tick
+    out_callbacks.on_event = sector0_on_event
+    out_callbacks.on_unload = sector0_on_unload
+    return true

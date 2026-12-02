@@ -1,0 +1,4 @@
+name = "0day_explorer"
+entry = "src/main.f1x"
+opt_level = 2
+simd = "auto"
